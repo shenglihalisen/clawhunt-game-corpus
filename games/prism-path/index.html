@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>棱镜折光 · Prism Path</title>
+<style>
+  :root { --bg:#0a0f1e; --panel:#111a2e; --line:#22304d; --text:#e8eefc; --muted:#8a9cc0; --cyan:#5eead4; --gold:#ffd166; --violet:#a78bfa; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; background:radial-gradient(1200px 600px at 50% -10%, #16224a 0%, var(--bg) 60%); color:var(--text); font-family: system-ui,"PingFang SC","Microsoft YaHei",sans-serif; display:flex; flex-direction:column; align-items:center; padding:18px 12px 28px; }
+  h1 { margin:0; font-size:22px; letter-spacing:.08em; }
+  .sub { margin:4px 0 12px; color:var(--muted); font-size:12.5px; }
+  .hud { width:min(480px,94vw); display:flex; align-items:center; gap:10px; font-size:13px; color:var(--muted); margin-bottom:8px; }
+  .hud b { color:var(--text); font-weight:600; }
+  .hud .sp { flex:1; }
+  button { font:inherit; cursor:pointer; border-radius:9px; border:1px solid var(--line); background:var(--panel); color:var(--text); padding:6px 12px; }
+  button:hover { border-color:var(--cyan); }
+  #board { width:min(480px,94vw); aspect-ratio:1; border-radius:14px; border:1px solid var(--line); background:#0c1326; box-shadow:0 24px 60px rgba(0,0,0,.45); display:block; cursor:pointer; }
+  .tips { width:min(480px,94vw); margin-top:10px; color:var(--muted); font-size:12px; display:flex; justify-content:space-between; }
+  .done { color:var(--gold); font-weight:600; }
+</style>
+</head>
+<body>
+<h1>棱镜折光</h1>
+<p class="sub">点击镜子（/ ↔ \）把光束折到每一颗水晶上</p>
+<div class="hud">
+  <span>关卡 <b id="lv">1 / 4</b></span>
+  <span>旋转 <b id="mv">0</b></span>
+  <span>水晶 <b id="tg">0 / 1</b></span>
+  <span class="sp"></span>
+  <button id="reset">重来</button>
+</div>
+<canvas id="board" width="480" height="480"></canvas>
+<div class="tips"><span>点击镜子旋转 90°</span><span id="msg"></span></div>
+
+<script>
+(function () {
+  "use strict";
+  var N = 6, CS = 80;
+  var LEVELS = [
+    { name: "第一折", grid: [
+      ".....T",
+      "......",
+      "......",
+      "......",
+      "......",
+      ">....\\"
+    ]},
+    { name: "折回去", grid: [
+      "......",
+      "......",
+      ">../..",
+      "......",
+      "......",
+      "T..\\.."
+    ]},
+    { name: "两次转角", grid: [
+      "..v...",
+      ".....T",
+      "......",
+      "../..\\",
+      "......",
+      "......"
+    ]},
+    { name: "双光束", grid: [
+      ">..../",
+      "......",
+      "..#...",
+      "T./...",
+      ".....T",
+      "..^..."
+    ]}
+  ];
+
+  var cv = document.getElementById("board");
+  var ctx = cv.getContext("2d");
+  var S = { idx: 0, grid: [], moves: 0, solved: false, lit: [], paths: [], t0: performance.now() };
+  var DIRS = { ">": [1, 0], "<": [-1, 0], "^": [0, -1], "v": [0, 1] };
+
+  function $(id) { return document.getElementById(id); }
+
+  function load(i) {
+    S.idx = Math.max(0, Math.min(LEVELS.length - 1, i));
+    S.grid = LEVELS[S.idx].grid.map(function (row) { return row.split(""); });
+    S.moves = 0;
+    trace();
+    render();
+  }
+
+  function reflect(d, m) {
+    var dx = d[0], dy = d[1];
+    if (m === "/") return dx === 1 ? [0, -1] : dx === -1 ? [0, 1] : dy === 1 ? [-1, 0] : [1, 0];
+    return dx === 1 ? [0, 1] : dx === -1 ? [0, -1] : dy === 1 ? [1, 0] : [-1, 0];
+  }
+
+  function trace() {
+    var targets = [], emitters = [], litSet = {};
+    for (var y = 0; y < N; y++) for (var x = 0; x < N; x++) {
+      var c = S.grid[y][x];
+      if (c === "T") targets.push(x + "," + y);
+      if (DIRS[c]) emitters.push([x, y, DIRS[c]]);
+    }
+    var paths = [];
+    for (var e = 0; e < emitters.length; e++) {
+      var x = emitters[e][0], y = emitters[e][1], d = emitters[e][2], seg = [[x, y]];
+      for (var step = 0; step < 80; step++) {
+        x += d[0]; y += d[1];
+        if (x < 0 || y < 0 || x >= N || y >= N) break;
+        seg.push([x, y]);
+        var c = S.grid[y][x];
+        if (c === "#") break;
+        if (c === "/" || c === "\\") { d = reflect(d, c); continue; }
+        if (c === "T") { litSet[x + "," + y] = 1; break; }
+      }
+      paths.push(seg);
+    }
+    S.lit = targets.map(function (k) { return !!litSet[k]; });
+    S.paths = paths;
+    var was = S.solved;
+    S.solved = S.lit.length > 0 && S.lit.every(Boolean);
+    if (S.solved && !was) {
+      if (S.idx < LEVELS.length - 1) setTimeout(function () { if (S.solved && S.idx < LEVELS.length - 1) load(S.idx + 1); }, 900);
+    }
+  }
+
+  function toggle(cx, cy) {
+    if (S.solved) return;
+    var c = S.grid[cy][cx];
+    if (c === "/") S.grid[cy][cx] = "\\";
+    else if (c === "\\") S.grid[cy][cx] = "/";
+    else return;
+    S.moves++;
+    trace();
+    render();
+  }
+
+  function center(x, y) { return [x * CS + CS / 2, y * CS + CS / 2]; }
+
+  function drawBoard(t) {
+    ctx.clearRect(0, 0, 480, 480);
+    for (var y = 0; y < N; y++) for (var x = 0; x < N; x++) {
+      ctx.fillStyle = (x + y) % 2 ? "#0d152b" : "#0f1930";
+      ctx.fillRect(x * CS, y * CS, CS, CS);
+      ctx.strokeStyle = "rgba(34,48,77,.55)";
+      ctx.strokeRect(x * CS + .5, y * CS + .5, CS - 1, CS - 1);
+    }
+    // beams
+    ctx.save();
+    ctx.lineCap = "round"; ctx.lineJoin = "round";
+    var pulse = 0.65 + 0.25 * Math.sin(t / 380);
+    for (var p = 0; p < S.paths.length; p++) {
+      var seg = S.paths[p];
+      if (seg.length < 2) continue;
+      for (var pass = 0; pass < 2; pass++) {
+        ctx.beginPath();
+        for (var i = 0; i < seg.length; i++) {
+          var pt = center(seg[i][0], seg[i][1]);
+          if (i === 0) ctx.moveTo(pt[0], pt[1]); else ctx.lineTo(pt[0], pt[1]);
+        }
+        ctx.strokeStyle = pass === 0 ? "rgba(94,234,212," + (0.18 * pulse) + ")" : "rgba(160,255,238," + (0.95 * pulse) + ")";
+        ctx.lineWidth = pass === 0 ? 12 : 2.5;
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+    // cells
+    for (y = 0; y < N; y++) for (x = 0; x < N; x++) {
+      var c = S.grid[y][x], cc = center(x, y);
+      if (c === "#") {
+        ctx.fillStyle = "#1a2644"; ctx.strokeStyle = "#31466f"; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.roundRect(x * CS + 9, y * CS + 9, CS - 18, CS - 18, 8); ctx.fill(); ctx.stroke();
+      } else if (c === "T") {
+        var on = S.lit.length && S.lit[tIndex(x, y)];
+        ctx.save();
+        ctx.translate(cc[0], cc[1]); ctx.rotate(Math.PI / 4);
+        ctx.shadowColor = on ? "#ffd166" : "rgba(0,0,0,0)"; ctx.shadowBlur = on ? 22 : 0;
+        ctx.fillStyle = on ? "#ffd166" : "#2a3854";
+        ctx.fillRect(-13, -13, 26, 26);
+        ctx.restore();
+        if (on) { ctx.strokeStyle = "rgba(255,209,102,.55)"; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(cc[0], cc[1], 26 + 3 * pulse, 0, 7); ctx.stroke(); }
+      } else if (c === "/" || c === "\\") {
+        ctx.save();
+        ctx.translate(cc[0], cc[1]);
+        ctx.strokeStyle = "#a78bfa"; ctx.lineWidth = 4; ctx.lineCap = "round";
+        ctx.shadowColor = "#7c5cff"; ctx.shadowBlur = 8;
+        var k = 22;
+        ctx.beginPath();
+        if (c === "/") { ctx.moveTo(-k, k); ctx.lineTo(k, -k); } else { ctx.moveTo(-k, -k); ctx.lineTo(k, k); }
+        ctx.stroke();
+        ctx.restore();
+        ctx.fillStyle = "#c4b5fd"; ctx.beginPath(); ctx.arc(cc[0], cc[1], 3.5, 0, 7); ctx.fill();
+      } else if (DIRS[c]) {
+        ctx.save(); ctx.translate(cc[0], cc[1]);
+        var d = DIRS[c]; ctx.rotate(Math.atan2(d[1], d[0]));
+        ctx.fillStyle = "#5eead4"; ctx.shadowColor = "#5eead4"; ctx.shadowBlur = 14;
+        ctx.beginPath(); ctx.moveTo(22, 0); ctx.lineTo(-12, -15); ctx.lineTo(-6, 0); ctx.lineTo(-12, 15); ctx.closePath(); ctx.fill();
+        ctx.restore();
+      }
+    }
+    if (S.solved) {
+      ctx.fillStyle = "rgba(8,13,26,.66)"; ctx.fillRect(0, 190, 480, 100);
+      ctx.fillStyle = "#ffd166"; ctx.textAlign = "center";
+      ctx.font = "700 34px system-ui,sans-serif";
+      ctx.fillText(S.idx === LEVELS.length - 1 ? "全部通关" : "通关 · 下一关", 240, 252);
+    }
+  }
+
+  function tIndex(x, y) {
+    var k = 0, n = 0;
+    for (var yy = 0; yy < N; yy++) for (var xx = 0; xx < N; xx++) {
+      if (S.grid[yy][xx] === "T") { if (xx === x && yy === y) return k; k++; }
+    }
+    return -1;
+  }
+
+  function render() {
+    $("lv").textContent = (S.idx + 1) + " / " + LEVELS.length;
+    $("mv").textContent = S.moves;
+    var lit = S.lit.filter(Boolean).length;
+    $("tg").textContent = lit + " / " + S.lit.length;
+    $("msg").textContent = S.solved ? (S.idx === LEVELS.length - 1 ? "全部通关！" : "通关！自动进入下一关…") : "";
+    $("msg").className = S.solved ? "done" : "";
+  }
+
+  function loop(t) { drawBoard(t); requestAnimationFrame(loop); }
+
+  cv.addEventListener("click", function (ev) {
+    var r = cv.getBoundingClientRect();
+    var x = Math.floor((ev.clientX - r.left) / r.width * N), y = Math.floor((ev.clientY - r.top) / r.height * N);
+    if (x >= 0 && y >= 0 && x < N && y < N) toggle(x, y);
+  });
+  document.getElementById("reset").addEventListener("click", function () { load(S.idx); });
+
+  // test hook
+  window.__g = {
+    levels: LEVELS.length,
+    load: load,
+    toggle: toggle,
+    state: function () { return { idx: S.idx, moves: S.moves, solved: S.solved, lit: S.lit.slice(), total: S.lit.length }; },
+    setMirror: function (x, y, ch) { S.grid[y][x] = ch; trace(); render(); },
+    mirrorList: function () {
+      var out = [];
+      for (var y = 0; y < N; y++) for (var x = 0; x < N; x++) if (S.grid[y][x] === "/" || S.grid[y][x] === "\\") out.push([x, y]);
+      return out;
+    }
+  };
+
+  load(0);
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>脉冲节拍 · Pulse Beat</title>
+<style>
+  :root { --bg:#090c18; --panel:#111728; --line:#243350; --text:#eef3ff; --muted:#8496b8;
+          --c0:#5eead4; --c1:#7aa2ff; --c2:#f5a524; --c3:#f472b6; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; background:radial-gradient(900px 500px at 50% 0%, #162044, var(--bg) 70%); color:var(--text);
+         font-family: system-ui,"PingFang SC","Microsoft YaHei",sans-serif; display:flex; flex-direction:column; align-items:center; padding:14px 12px 22px; }
+  h1 { margin:0; font-size:21px; letter-spacing:.1em; }
+  .sub { margin:3px 0 10px; color:var(--muted); font-size:12px; }
+  .hud { width:min(420px,94vw); display:flex; gap:8px; align-items:center; font-size:12.5px; color:var(--muted); }
+  .hud b { color:var(--text); font-size:15px; font-variant-numeric:tabular-nums; }
+  .hud .sp { flex:1; }
+  .hud button, .songs button { font:inherit; cursor:pointer; border-radius:8px; border:1px solid var(--line); background:var(--panel); color:var(--text); padding:5px 10px; font-size:12px; }
+  .songs { width:min(420px,94vw); display:flex; gap:6px; margin:8px 0 8px; }
+  .songs button { flex:1; }
+  .songs button.on { border-color:var(--c0); color:var(--c0); }
+  #stage { width:min(420px,94vw); border-radius:14px; border:1px solid var(--line); display:block; background:#0b1020; box-shadow:0 22px 60px rgba(0,0,0,.5); touch-action:manipulation; }
+  .foot { width:min(420px,94vw); display:flex; justify-content:space-between; color:var(--muted); font-size:12px; margin-top:8px; }
+</style>
+</head>
+<body>
+<h1>脉冲节拍</h1>
+<p class="sub">音符落到判定线时，按 D / F / J / K（或点轨道）</p>
+<div class="hud">
+  <span>分数 <b id="score">0</b></span>
+  <span>连击 <b id="combo">0</b></span>
+  <span class="sp"></span>
+  <button id="btnMain">开始</button>
+</div>
+<div class="songs" id="songs"></div>
+<canvas id="stage" width="420" height="620"></canvas>
+<div class="foot"><span id="status">选一首，点开始</span><span>Perfect 300 · Good 150</span></div>
+
+<script>
+(function () {
+  "use strict";
+  var W = 420, H = 620, LANES = 4, LANE_X = 90, LANE_W = 60, HIT_Y = 540, SPEED = 430;
+  var LANE_KEYS = { KeyD: 0, KeyF: 1, KeyJ: 2, KeyK: 3 };
+  var COLORS = ["#5eead4", "#7aa2ff", "#f5a524", "#f472b6"];
+
+  // 8 eighth-slots per bar; digit = lane, . = rest, _ = hold-blank (treated as rest)
+  var SONGS = [
+    { name: "晨光 · 100", bpm: 100, bars: [
+      "0...1...", "2...1...", "0.1.2.3.", "2...1...",
+      "0...0...", "1...2...", "3.2.1.0.", "1.......",
+      "0.1.0.1.", "2.3.2.3.", "0...1...", "2...3...",
+      "3.2.1.0.", "1.2.3.4".replace("4", "3"), "0.1.2.3.", "0...0..."
+    ]},
+    { name: "霓虹 · 126", bpm: 126, bars: [
+      "0...1...", "0...1.2.", "0.1.2...", "1.2.3...",
+      "0...1...", "2.3.2.1.", "0.0.1.1.", "2.2.3.3.",
+      "0...1...", "0...1.2.", "3.2.1.0.", "1.2.3...",
+      "0.1.0.1.", "2.3.2.3.", "0...1...", "0.1...2."
+    ]},
+    { name: "星雨 · 140", bpm: 140, bars: [
+      "0.0.1.1.", "2.2.3.3.", "0.1.0.1.", "2.3.2.3.",
+      "0...1...", "0.1.2.3.", "1.0.1.0.", "2.3.2.3.",
+      "0.0.0.1.", "1.1.2.2.", "2.2.3.3.", "3.3.2.2.",
+      "0.1.2.3.", "3.2.1.0.", "0...1...", "0.1.2.3."
+    ]}
+  ];
+
+  var cv = document.getElementById("stage");
+  var ctx = cv.getContext("2d");
+  var $ = function (id) { return document.getElementById(id); };
+
+  var S = {
+    song: 0, phase: "ready", // ready | playing | result
+    notes: [], t0: 0, endAt: 0,
+    score: 0, combo: 0, maxCombo: 0, p: 0, g: 0, m: 0,
+    pops: [], parts: [], lastBeat: -1, ac: null
+  };
+
+  function buildChart(song) {
+    var step = 60 / song.bpm / 2, notes = [];
+    for (var b = 0; b < song.bars.length; b++) {
+      var bar = song.bars[b];
+      for (var s = 0; s < 8; s++) {
+        var ch = bar[s];
+        if (ch >= "0" && ch <= "3") notes.push({ t: (b * 8 + s) * step, lane: +ch, judged: 0 });
+      }
+    }
+    notes.sort(function (a, b) { return a.t - b.t; });
+    return notes;
+  }
+
+  function now() { return (performance.now() - S.t0) / 1000; }
+
+  // ---------- audio ----------
+  function ensureAudio() {
+    try {
+      if (!S.ac) S.ac = new (window.AudioContext || window.webkitAudioContext)();
+      if (S.ac.state === "suspended") S.ac.resume();
+    } catch (e) { S.ac = null; }
+  }
+  function tone(freq, dur, vol, type) {
+    if (!S.ac) return;
+    try {
+      var o = S.ac.createOscillator(), g = S.ac.createGain();
+      o.type = type || "triangle"; o.frequency.value = freq;
+      g.gain.setValueAtTime(vol, S.ac.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.0001, S.ac.currentTime + dur);
+      o.connect(g); g.connect(S.ac.destination); o.start(); o.stop(S.ac.currentTime + dur);
+    } catch (e) {}
+  }
+  var MELODY = [261.63, 293.66, 329.63, 392.0, 329.63, 293.66, 261.63, 220.0];
+
+  function startGame() {
+    var song = SONGS[S.song];
+    S.notes = buildChart(song);
+    var last = S.notes[S.notes.length - 1].t;
+    S.score = 0; S.combo = 0; S.maxCombo = 0; S.p = 0; S.g = 0; S.m = 0;
+    S.pops = []; S.parts = []; S.lastBeat = -1;
+    S.t0 = performance.now() + 1200;
+    S.endAt = last + 1.6;
+    S.phase = "playing";
+    ensureAudio();
+    $("btnMain").textContent = "重开";
+    $("status").textContent = "开始了 · D F J K";
+  }
+
+  function judge(lane) {
+    if (S.phase !== "playing") return "idle";
+    var t = now(), best = null, bestDt = 9;
+    for (var i = 0; i < S.notes.length; i++) {
+      var n = S.notes[i];
+      if (n.lane !== lane || n.judged) continue;
+      var dt = Math.abs(t - n.t);
+      if (dt < bestDt) { bestDt = dt; best = n; }
+    }
+    if (!best || bestDt > 0.18) return "empty";
+    if (bestDt <= 0.09) { best.judged = 1; S.p++; S.score += 300; S.combo++; pop(lane, "PERFECT", COLORS[0]); tone(880, .08, .1); }
+    else { best.judged = 1; S.g++; S.score += 150; S.combo++; pop(lane, "GOOD", COLORS[1]); tone(660, .08, .08); }
+    if (S.combo > S.maxCombo) S.maxCombo = S.combo;
+    return "ok";
+  }
+
+  function pop(lane, text, color) {
+    S.pops.push({ lane: lane, text: text, color: color, at: performance.now() });
+    for (var i = 0; i < 8; i++) S.parts.push({ lane: lane, a: Math.random() * 6.28, v: 60 + Math.random() * 140, at: performance.now() });
+  }
+
+  function autoMiss(t) {
+    for (var i = 0; i < S.notes.length; i++) {
+      var n = S.notes[i];
+      if (!n.judged && t > n.t + 0.18) { n.judged = 2; S.m++; S.combo = 0; }
+    }
+  }
+
+  // ---------- draw ----------
+  function laneX(l) { return LANE_X + l * LANE_W; }
+
+  function draw() {
+    var t = S.phase === "playing" ? now() : 0;
+    ctx.clearRect(0, 0, W, H);
+    // backdrop
+    for (var l = 0; l < LANES; l++) {
+      var g = ctx.createLinearGradient(0, 0, 0, H);
+      g.addColorStop(0, "rgba(17,23,40,.2)"); g.addColorStop(1, "rgba(17,23,40,.9)");
+      ctx.fillStyle = l % 2 ? "#0d1428" : "#0b1122";
+      ctx.fillRect(laneX(l), 0, LANE_W, H);
+    }
+    // beat pulse ring at hit line
+    if (S.phase === "playing" && t >= 0) {
+      var beat = 60 / SONGS[S.song].bpm;
+      var bi = Math.floor(t / beat);
+      if (bi !== S.lastBeat) {
+        S.lastBeat = bi;
+        tone(MELODY[bi % MELODY.length], 0.16, 0.045, "sine");
+        tone(MELODY[bi % MELODY.length] / 2, 0.2, 0.03, "triangle");
+      }
+    }
+    // hit line
+    ctx.save();
+    ctx.shadowColor = "#5eead4"; ctx.shadowBlur = 16;
+    ctx.fillStyle = "rgba(94,234,212,.85)";
+    ctx.fillRect(LANE_X - 8, HIT_Y - 2, LANE_W * LANES + 16, 4);
+    ctx.restore();
+    // keys hint
+    ctx.fillStyle = "#5b6c8f"; ctx.font = "600 13px system-ui,sans-serif"; ctx.textAlign = "center";
+    "DFJK".split("").forEach(function (k, i) { ctx.fillText(k, laneX(i) + LANE_W / 2, HIT_Y + 32); });
+
+    if (S.phase === "playing") {
+      for (var i = 0; i < S.notes.length; i++) {
+        var n = S.notes[i];
+        if (n.judged) continue;
+        var y = HIT_Y - (n.t - t) * SPEED;
+        if (y < -30 || y > HIT_Y + 40) continue;
+        var x = laneX(n.lane) + 8, w = LANE_W - 16, h = 16;
+        ctx.save();
+        ctx.shadowColor = COLORS[n.lane]; ctx.shadowBlur = 12;
+        ctx.fillStyle = COLORS[n.lane];
+        roundRect(x, y - h, w, h, 8); ctx.fill();
+        ctx.restore();
+      }
+    }
+    // particles
+    var pn = performance.now();
+    S.parts = S.parts.filter(function (p) { return pn - p.at < 380; });
+    S.parts.forEach(function (p) {
+      var age = (pn - p.at) / 380, r = age * p.v;
+      ctx.globalAlpha = 1 - age; ctx.fillStyle = COLORS[p.lane];
+      ctx.beginPath(); ctx.arc(laneX(p.lane) + LANE_W / 2 + Math.cos(p.a) * r, HIT_Y + Math.sin(p.a) * r, 2.5, 0, 7); ctx.fill();
+      ctx.globalAlpha = 1;
+    });
+    // pops
+    S.pops = S.pops.filter(function (p) { return pn - p.at < 480; });
+    S.pops.forEach(function (p) {
+      var age = (pn - p.at) / 480;
+      ctx.globalAlpha = 1 - age; ctx.fillStyle = p.color; ctx.font = "700 16px system-ui,sans-serif"; ctx.textAlign = "center";
+      ctx.fillText(p.text, laneX(p.lane) + LANE_W / 2, HIT_Y - 26 - age * 26);
+      ctx.globalAlpha = 1;
+    });
+
+    if (S.phase === "ready") {
+      ctx.fillStyle = "rgba(6,10,22,.6)"; ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = "#eef3ff"; ctx.font = "700 24px system-ui,sans-serif"; ctx.textAlign = "center";
+      ctx.fillText("准备好了吗", W / 2, 280);
+      ctx.fillStyle = "#8496b8"; ctx.font = "14px system-ui,sans-serif";
+      ctx.fillText("点上方「开始」，跟着节拍按 D F J K", W / 2, 314);
+    }
+    if (S.phase === "result") {
+      ctx.fillStyle = "rgba(6,10,22,.78)"; ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = "#5eead4"; ctx.font = "700 30px system-ui,sans-serif"; ctx.textAlign = "center";
+      ctx.fillText("结算", W / 2, 200);
+      ctx.fillStyle = "#eef3ff"; ctx.font = "700 42px ui-monospace,monospace";
+      ctx.fillText(String(S.score), W / 2, 268);
+      ctx.font = "15px system-ui,sans-serif"; ctx.fillStyle = "#a9b9d8";
+      ctx.fillText("最大连击 " + S.maxCombo, W / 2, 312);
+      ctx.fillText("PERFECT " + S.p + "  ·  GOOD " + S.g + "  ·  MISS " + S.m, W / 2, 340);
+      var total = S.p + S.g + S.m;
+      var acc = total ? Math.round((S.p + S.g * 0.6) / total * 100) : 0;
+      ctx.fillStyle = "#ffd166"; ctx.font = "600 20px system-ui,sans-serif";
+      ctx.fillText("准确率 " + acc + "%", W / 2, 380);
+      ctx.fillStyle = "#8496b8"; ctx.font = "13px system-ui,sans-serif";
+      ctx.fillText("点「重开」再来一次", W / 2, 420);
+    }
+  }
+
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+  }
+
+  function frame() {
+    if (S.phase === "playing") {
+      var t = now();
+      autoMiss(t);
+      if (t > S.endAt) { S.phase = "result"; $("btnMain").textContent = "重开"; $("status").textContent = "结束 · 看结算"; }
+    }
+    $("score").textContent = S.score;
+    $("combo").textContent = S.combo;
+    draw();
+    requestAnimationFrame(frame);
+  }
+
+  // ---------- input ----------
+  window.addEventListener("keydown", function (e) {
+    if (e.code in LANE_KEYS) { e.preventDefault(); judge(LANE_KEYS[e.code]); }
+  });
+  cv.addEventListener("pointerdown", function (ev) {
+    if (S.phase !== "playing") return;
+    var r = cv.getBoundingClientRect();
+    var l = Math.floor((ev.clientX - r.left) / r.width * W - LANE_X) / LANE_W | 0;
+    if (l >= 0 && l < LANES) judge(l);
+  });
+  $("btnMain").addEventListener("click", startGame);
+
+  // song selector
+  var box = $("songs");
+  SONGS.forEach(function (s, i) {
+    var b = document.createElement("button");
+    b.textContent = s.name; if (i === 0) b.className = "on";
+    b.addEventListener("click", function () {
+      S.song = i; S.phase = "ready"; $("btnMain").textContent = "开始"; $("status").textContent = "已选 " + s.name;
+      Array.prototype.forEach.call(box.children, function (c, j) { c.className = j === i ? "on" : ""; });
+    });
+    box.appendChild(b);
+  });
+
+  window.__g = {
+    songs: SONGS.map(function (s) { return s.name; }),
+    select: function (i) { S.song = i; S.phase = "ready"; },
+    start: startGame,
+    judge: judge,
+    state: function () { return { phase: S.phase, song: S.song, score: S.score, combo: S.combo, p: S.p, g: S.g, m: S.m, notes: S.notes.length }; },
+    finishNow: function () { S.phase = "result"; }
+  };
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
