@@ -47,8 +47,8 @@ python tests/smoke.py
 ## 模型与执行工具
 
 - 制作模型：**DeepSeek-V4.1-Flash**（非闭源，DeepSeek 系列）
-- 执行工具：**WorkBuddy Agent**（自带技能与工具调用的本地 agent harness）
-- 会话记录：`traces/session-2026-12-29-game-corpus.jsonl`（WorkBuddy 会话日志导出，已脱敏）
+- 执行工具：**DSH harness**（DeepSeek Harness，模型与执行工具分开标注）
+- 会话记录：`traces/session-2026-12-29-game-corpus.jsonl`（DSH harness 会话日志导出，已脱敏）
 
 ## 授权
 

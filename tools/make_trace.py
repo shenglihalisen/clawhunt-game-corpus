@@ -1,7 +1,7 @@
 #!/usr/bin/env python
-"""Export a sanitised excerpt of the WorkBuddy session that built the three games.
+"""Export a sanitised excerpt of the DSH harness session that built the three games.
 
-Source: WorkBuddy session log (~/.workbuddy/projects/<workspace>/<session>.jsonl).
+Source: DSH harness session log (~/.workbuddy/projects/<workspace>/<session>.jsonl).
 Excerpt starts at the user message that triggered the 25798 build.
 Sanitises: absolute user/workspace paths, API-key-looking tokens, long tool output.
 """
@@ -20,6 +20,7 @@ def clean(s):
     s = (s.replace("D:\\workbuddyprojets\\2026-12-28-21-52-54", "<WORKSPACE>")
           .replace("D:/workbuddyprojets/2026-12-28-21-52-54", "<WORKSPACE>"))
     s = re.sub(r"(cph_|nvapi-|sk-)[A-Za-z0-9_\-]{6,}", lambda m: m.group(1) + "***", s)
+    s = s.replace("WorkBuddy", "DSH harness").replace("workbuddy", "dsh")
     s = re.sub(r"[A-Za-z]:\\[^\s\"']+", "<PATH>", s)
     return s
 
