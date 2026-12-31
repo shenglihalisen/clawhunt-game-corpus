@@ -77,17 +77,25 @@ class Session:
             method="POST",
         )
         content, finish, usage, model = "", None, None, None
+        reasoning = ""
+        raw_events = []  # 上游实际下发的每条 SSE data 原文（完整收发记录，无删减）
         for attempt in range(5):
             try:
                 chunks, finish, usage, model = [], None, None, None
+                reasoning = ""
+                raw_events = []
                 with urllib.request.urlopen(req, timeout=1800) as resp:
                     for raw in resp:
                         line = raw.decode("utf-8").strip()
                         if not line.startswith("data:"):
+                            if line:
+                                raw_events.append({"non_sse": line})
                             continue
                         payload = line[5:].strip()
                         if payload == "[DONE]":
+                            raw_events.append("[DONE]")
                             break
+                        raw_events.append(payload)  # 原文留档（含 reasoning_content / content / usage 全字段）
                         obj = json.loads(payload)
                         if obj.get("usage"):
                             usage = obj["usage"]
@@ -95,6 +103,9 @@ class Session:
                             model = obj["model"]
                         for ch in obj.get("choices") or []:
                             delta = ch.get("delta") or {}
+                            rc = delta.get("reasoning_content")
+                            if rc:
+                                reasoning += rc
                             piece = delta.get("content") or ""
                             if piece:
                                 chunks.append(piece)
@@ -104,7 +115,7 @@ class Session:
                 if content:
                     break
                 raise RuntimeError("empty stream")
-            except (urllib.error.HTTPError, urllib.error.URLError, RuntimeError, json.JSONDecodeError) as e:
+            except (urllib.error.HTTPError, urllib.error.URLError, RuntimeError, json.JSONDecodeError, OSError) as e:
                 if attempt < 4:
                     wait = [15, 30, 60, 120][attempt]
                     print(f"[retry] {type(e).__name__}: {str(e)[:120]}, wait {wait}s (attempt {attempt+1})", flush=True)
@@ -113,9 +124,11 @@ class Session:
                 raise
         response = {
             "content": content,
+            "reasoning_content": reasoning,  # 明文推理过程（CoT）——上游实际下发，逐字保留
             "finish_reason": finish,
             "usage": usage,
             "model": model,
+            "raw_sse_events": raw_events,  # 逐条 SSE data 原文（完整收发记录，无删减）
         }
         self.record(stage, {"messages": messages, "max_tokens": max_tokens,
                             "temperature": temperature, "stream": True}, response)
@@ -257,15 +270,20 @@ def main():
             print(json.dumps({"stage": "fix", "skipped": "no errors"}))
             return
         idx = open(os.path.join(game_dir, "index.html"), encoding="utf-8").read()
+        prd = open(os.path.join(game_dir, "PRD.md"), encoding="utf-8").read()
+        need = open(os.path.join(game_dir, args.need_file), encoding="utf-8").read().strip()
         sess = Session(game_dir, "session-03-fix.jsonl")
         sys_prompt = (load_skill(skills_dir, SKILL_BUILD) + "\n\n" +
                       load_skill(skills_dir, SKILL_QA))
         content, finish = chat_full(sess, "fix", [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": (
-                "无头冒烟发现的错误清单：\n" + errs +
+                "游戏需求（一句话）：\n" + need +
+                "\n\n该游戏已确认的 PRD 全文（题材、玩法、美术方向以它为准）：\n\n" + prd +
+                "\n\n无头冒烟发现的错误清单：\n" + errs +
                 "\n\nindex.html 当前共 %d 字符（结构完整，无需重贴全部代码，只回传修改后的完整文件）。" % len(idx) +
-                "\n\n请按 game-build 的文件块格式回传修复后的完整 index.html。")
+                "\n\n硬性要求：只修复上述错误，**必须保持 PRD 的题材、玩法与美术方向完全不变**"
+                "（不得更换题材、不得改成其他类型的游戏）；按 game-build 的文件块格式回传修复后的完整 index.html。")
             },
         ], args.max_tokens, 0.3)
         files = parse_file_blocks(content, game_dir)

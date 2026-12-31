@@ -2,1209 +2,1092 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>HIVE EXPRESS · 蜂巢快递</title>
+<title>蜂巢快递</title>
 <style>
-  html,body{
-    margin:0;
-    padding:0;
-    height:100%;
-    background:#141a12;
-    color:#f7f2df;
-    font-family:system-ui,-apple-system,"Segoe UI",sans-serif;
-    display:flex;
-    align-items:center;
-    justify-content:center;
-    overflow:hidden;
-  }
-  canvas{
-    max-width:100vw;
-    max-height:100vh;
-    box-shadow:0 18px 50px rgba(0,0,0,.45);
-    background:#1b2418;
-    image-rendering:auto;
-  }
+  html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#1a1206;}
+  canvas{display:block;cursor:pointer;}
 </style>
 </head>
 <body>
-<canvas id="game" width="800" height="600"></canvas>
+<canvas id="cv"></canvas>
 <script>
-(function(){
-  "use strict";
+"use strict";
+/* ============================================================
+   蜂巢快递 —— 单文件程序化生成游戏
+   六边巢室限时递送 · 季节开合 · 花路捷径 · 黄蜂巡逻
+   ============================================================ */
+var cv = document.getElementById('cv');
+var ctx = cv.getContext('2d');
+var W = 0, H = 0, DPR = 1;
 
-  /* ---------- 基础环境 ---------- */
-  const canvas = document.getElementById("game");
-  const ctx = canvas.getContext("2d");
-  const W = canvas.width;
-  const H = canvas.height;
+function resize(){
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = W * DPR; cv.height = H * DPR;
+  cv.style.width = W + 'px'; cv.style.height = H + 'px';
+}
+window.addEventListener('resize', resize);
+resize();
 
-  const STORAGE_KEY = "hiveExpressHighScore_v1";
-  const rand = (a,b)=>a+Math.random()*(b-a);
-  const clamp = (v,a,b)=>v<a?a:(v>b?b:v);
-  const dist = (ax,ay,bx,by)=>Math.hypot(ax-bx,ay-by);
-  const hashN = (n)=>{
-    const s = Math.sin(n*127.1+13.7)*43758.5453;
-    return s-Math.floor(s);
-  };
+/* ---------------- 常量 ---------------- */
+var SQ3 = Math.sqrt(3);
+var MAP_R = 4;                       // 六边地图半径
+var DIRS = [[1,0],[1,-1],[0,-1],[-1,0],[-1,1],[0,1]]; // 六向邻居(轴向坐标)
+var SEASONS = [
+  {name:'春', r:127, g:191, b:95},
+  {name:'夏', r:255, g:210, b:63},
+  {name:'秋', r:255, g:140, b:58},
+  {name:'冬', r:111, g:195, b:223}
+];
+var CELL_FILL = ['#b9d89b', '#f0d488', '#edbd7c', '#b7d6da']; // 各季节开启巢室底色
+var CELL_EDGE = ['#7fae62', '#c9a44e', '#c98f4a', '#7fb0b6'];
+var SEASON_LEN = 20;                 // 每季 20 秒
+var CENTER = '0,0';
+var MOVE_DUR = 0.12;                 // 120ms 滑动补间
 
-  /* ---------- 音效：WebAudio 程序化合成 ---------- */
-  let audioCtx = null;
-  let muted = false;
+/* 方向键 → 六向（平面俯视：上/下/左上/右上/左下/右下） */
+var CODE_DIR = {
+  ArrowUp:[0,-1],   KeyW:[0,-1],
+  ArrowDown:[0,1],  KeyS:[0,1],
+  ArrowLeft:[-1,0], KeyA:[-1,0],   // 左上
+  ArrowRight:[1,-1],KeyD:[1,-1],   // 右上
+  KeyQ:[-1,1],                     // 左下
+  KeyE:[1,0]                       // 右下
+};
+var MOVE_CODES = ['ArrowUp','KeyW','ArrowDown','KeyS','ArrowLeft','KeyA','ArrowRight','KeyD','KeyQ','KeyE'];
+var heldKeys = {};
 
-  function getAudioCtx(){
-    if(!audioCtx){
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if(!AC) return null;
-      audioCtx = new AC();
+/* ---------------- 地图 ---------------- */
+var cells = {};
+function k(q, r){ return q + ',' + r; }
+function parseKey(key){
+  var i = key.indexOf(',');
+  return { q: +key.slice(0, i), r: +key.slice(i + 1) };
+}
+function hexDist(aq, ar, bq, br){
+  var dq = aq - bq, dr = ar - br;
+  return (Math.abs(dq) + Math.abs(dr) + Math.abs(dq + dr)) / 2;
+}
+function cellPx(key){
+  var p = parseKey(key);
+  return { x: 1.5 * p.q, y: SQ3 * (p.r + p.q / 2) };
+}
+
+function initMap(){
+  cells = {};
+  for(var q = -MAP_R; q <= MAP_R; q++){
+    for(var r = -MAP_R; r <= MAP_R; r++){
+      if(Math.abs(q + r) > MAP_R) continue;
+      cells[k(q,r)] = { q:q, r:r, type:'normal', closed:false, cap:0,
+                        bloom:-1, nectar:false, pulse:Math.random() * 6.28 };
     }
-    if(audioCtx.state === "suspended"){
-      audioCtx.resume().catch(()=>{});
+  }
+  // 永久岩蜡障碍
+  var rocks = [k(2,0), k(-1,-1), k(-2,2), k(0,-3)];
+  for(var i = 0; i < rocks.length; i++){
+    if(cells[rocks[i]]){ cells[rocks[i]].type = 'rock'; cells[rocks[i]].closed = true; cells[rocks[i]].cap = 1; }
+  }
+  // 花路巢室：仅在特定季节绽放通行
+  var flowers = [k(3,-1), k(-3,1), k(1,-3), k(-1,3), k(2,2), k(-2,-2)];
+  for(var j = 0; j < flowers.length; j++){
+    if(cells[flowers[j]]){ cells[flowers[j]].type = 'flower'; cells[flowers[j]].bloom = j % 4; }
+  }
+}
+// 春季初始态：仅岩石封闭
+function springMap(){
+  for(var key in cells){
+    var c = cells[key];
+    if(c.type === 'rock'){ c.closed = true; c.cap = 1; }
+    else if(c.type === 'flower'){ c.closed = (c.bloom !== 0); c.cap = c.closed ? 1 : 0; }
+    else { c.closed = false; c.cap = 0; }
+  }
+}
+
+/* ---------------- 全局状态 ---------------- */
+var G = {
+  state:'title', paused:false, muted:false,
+  t:0, titleT:0,
+  seasonIdx:0, seasonCount:0, seasonTimer:SEASON_LEN,
+  score:0, combo:0, maxCombo:0, deliveries:0, hits:0,
+  order:null, carrying:false,
+  wasps:[], particles:[], messages:[],
+  hintT:0, hintPath:null,
+  flashT:0, flashColor:'255,80,80',
+  invulnT:0, shakeT:0, trailTimer:0,
+  overReason:'', newBest:{score:false, combo:false, deli:false}
+};
+var bee = { fq:0, fr:0, tq:0, tr:0, moveT:1, ang:0, cell:CENTER };
+
+/* ---------------- 工具 ---------------- */
+function shuffle(a){
+  for(var i = a.length - 1; i > 0; i--){
+    var j = Math.floor(Math.random() * (i + 1));
+    var t = a[i]; a[i] = a[j]; a[j] = t;
+  }
+  return a;
+}
+function pickCell(fn){
+  var pool = [];
+  for(var key in cells){ if(fn(cells[key], key)) pool.push(key); }
+  if(!pool.length) return null;
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+function entPx(e){
+  var a = cellPx(k(e.fq, e.fr)), b = cellPx(k(e.tq, e.tr));
+  var t = Math.min(1, e.moveT);
+  return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
+}
+function isGoalKey(key){
+  if(key === CENTER) return true;
+  var o = G.order;
+  return !!(o && (key === o.target || key === o.waypoint));
+}
+function goalKey(){
+  var o = G.order;
+  if(!o) return CENTER;
+  if(o.phase === 'pickup') return CENTER;
+  if(o.phase === 'leg0' && o.waypoint) return o.waypoint;
+  return o.target;
+}
+
+/* ---------------- 寻路（开启巢室 BFS） ---------------- */
+function bfsPath(fromK, toK){
+  if(fromK === toK) return [fromK];
+  var prev = {}, seen = {}, queue = [fromK];
+  seen[fromK] = true;
+  while(queue.length){
+    var cur = queue.shift();
+    var pc = parseKey(cur);
+    for(var i = 0; i < DIRS.length; i++){
+      var nk = k(pc.q + DIRS[i][0], pc.r + DIRS[i][1]);
+      if(seen[nk]) continue;
+      var c = cells[nk];
+      if(!c || c.closed) continue;
+      seen[nk] = true; prev[nk] = cur;
+      if(nk === toK){
+        var path = [toK], t2 = prev[toK];
+        while(t2 !== undefined){ path.unshift(t2); t2 = prev[t2]; }
+        return path;
+      }
+      queue.push(nk);
     }
-    return audioCtx;
   }
+  return null;
+}
+function pathExists(fromK, toK){ return bfsPath(fromK, toK) !== null; }
 
-  function ensureAudio(){
-    getAudioCtx();
+/* ---------------- 粒子 / 浮动消息 ---------------- */
+function burst(x, y, n, color, spd){
+  for(var i = 0; i < n; i++){
+    var a = Math.random() * 6.283;
+    var s = (0.4 + Math.random() * 0.6) * (spd || 1.6);
+    G.particles.push({ x:x, y:y, vx:Math.cos(a)*s, vy:Math.sin(a)*s,
+                       life:0.5 + Math.random()*0.5, max:1, color:color,
+                       size:0.04 + Math.random()*0.05 });
   }
-
-  function tone(freq,dur,type="sine",vol=0.16,slideTo=null,delay=0){
-    if(muted) return;
-    const ac = getAudioCtx();
-    if(!ac) return;
-    const t0 = ac.currentTime + delay;
-    const osc = ac.createOscillator();
-    const gain = ac.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(Math.max(1,freq), t0);
-    if(slideTo){
-      osc.frequency.exponentialRampToValueAtTime(Math.max(1,slideTo), t0+dur);
-    }
-    gain.gain.setValueAtTime(0.0001, t0);
-    gain.gain.linearRampToValueAtTime(vol, t0+0.012);
-    gain.gain.exponentialRampToValueAtTime(0.0001, t0+dur);
-    osc.connect(gain);
-    gain.connect(ac.destination);
-    osc.start(t0);
-    osc.stop(t0+dur+0.03);
+}
+function updateParticles(dt){
+  for(var i = G.particles.length - 1; i >= 0; i--){
+    var p = G.particles[i];
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.vx *= 0.92; p.vy *= 0.92;
+    p.life -= dt;
+    if(p.life <= 0) G.particles.splice(i, 1);
   }
-
-  function noiseBurst(dur=0.18,vol=0.12,delay=0){
-    if(muted) return;
-    const ac = getAudioCtx();
-    if(!ac) return;
-    const len = Math.max(1, Math.floor(ac.sampleRate*dur));
-    const buf = ac.createBuffer(1,len,ac.sampleRate);
-    const data = buf.getChannelData(0);
-    for(let i=0;i<len;i++){
-      data[i] = (Math.random()*2-1) * (1-i/len);
-    }
-    const src = ac.createBufferSource();
-    const gain = ac.createGain();
-    src.buffer = buf;
-    gain.gain.value = vol;
-    src.connect(gain);
-    gain.connect(ac.destination);
-    src.start(ac.currentTime+delay);
+}
+function msg(text, color){ G.messages.push({ text:text, color:color || '#fff', life:2.2, y:0 }); }
+function updateMessages(dt){
+  for(var i = G.messages.length - 1; i >= 0; i--){
+    var m = G.messages[i]; m.life -= dt; m.y += 20 * dt;
+    if(m.life <= 0) G.messages.splice(i, 1);
   }
+}
 
-  const sfxPickup = ()=>{
-    tone(520,0.09,"triangle",0.15,760);
-    tone(780,0.09,"sine",0.10,1040,0.06);
-  };
-  const sfxDeliver = ()=>{
-    tone(523,0.10,"square",0.09);
-    tone(659,0.10,"square",0.09,null,0.08);
-    tone(784,0.16,"square",0.09,null,0.16);
-  };
-  const sfxHit = ()=>{
-    tone(220,0.24,"sawtooth",0.15,70);
-    noiseBurst(0.16,0.10);
-  };
-  const sfxDayStart = ()=>{
-    tone(392,0.14,"sine",0.13,523);
-    tone(523,0.18,"sine",0.11,659,0.10);
-  };
-  const sfxGameOver = ()=>{
-    tone(330,0.34,"sawtooth",0.13,110);
-    tone(165,0.52,"sine",0.13,55,0.16);
-    noiseBurst(0.30,0.08,0.10);
-  };
-  const sfxWin = ()=>{
-    [523,659,784,1046].forEach((f,i)=>tone(f,0.18,"square",0.10,null,i*0.12));
-  };
-
-  /* ---------- 存档 ---------- */
-  function loadHighScore(){
+/* ---------------- WebAudio 程序化音效 ---------------- */
+var AC = null, master = null;
+function ensureAudio(){
+  if(!AC){
     try{
-      const v = parseInt(window.localStorage.getItem(STORAGE_KEY) || "0",10);
-      return Number.isFinite(v) && v>0 ? v : 0;
-    }catch(e){
-      return 0;
+      var Ctx = window.AudioContext || window.webkitAudioContext;
+      if(!Ctx) return;
+      AC = new Ctx();
+      master = AC.createGain();
+      master.gain.value = G.muted ? 0 : 0.35;
+      master.connect(AC.destination);
+      startDrone();
+    }catch(e){ AC = null; }
+  } else if(AC.state === 'suspended'){
+    try{ AC.resume(); }catch(e){}
+  }
+}
+function tone(type, f0, f1, dur, vol, delay, lp){
+  if(!AC || G.muted) return;
+  try{
+    var t0 = AC.currentTime + (delay || 0);
+    var o = AC.createOscillator(), g = AC.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(f0, t0);
+    if(f1 && f1 > 0) o.frequency.exponentialRampToValueAtTime(f1, t0 + dur);
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(vol, t0 + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    var node = o;
+    if(lp){
+      var f = AC.createBiquadFilter();
+      f.type = 'lowpass'; f.frequency.value = lp;
+      o.connect(f); node = f;
     }
-  }
-  function saveHighScore(){
-    try{
-      window.localStorage.setItem(STORAGE_KEY,String(highScore));
-    }catch(e){}
-  }
+    node.connect(g); g.connect(master);
+    o.start(t0); o.stop(t0 + dur + 0.05);
+  }catch(e){}
+}
+function noiseSfx(dur, vol, delay){
+  if(!AC || G.muted) return;
+  try{
+    var t0 = AC.currentTime + (delay || 0);
+    var n = Math.floor(AC.sampleRate * dur);
+    var buf = AC.createBuffer(1, n, AC.sampleRate);
+    var d = buf.getChannelData(0);
+    for(var i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
+    var src = AC.createBufferSource(); src.buffer = buf;
+    var g = AC.createGain(); g.gain.value = vol;
+    var f = AC.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 900;
+    src.connect(f); f.connect(g); g.connect(master);
+    src.start(t0);
+  }catch(e){}
+}
+// 蜂群氛围垫音（LFO 调制）
+function startDrone(){
+  try{
+    var o1 = AC.createOscillator(), o2 = AC.createOscillator();
+    var g = AC.createGain(), lp = AC.createBiquadFilter();
+    var lfo = AC.createOscillator(), lg = AC.createGain();
+    o1.type = 'sawtooth'; o1.frequency.value = 108;
+    o2.type = 'sawtooth'; o2.frequency.value = 111.5;
+    lp.type = 'lowpass'; lp.frequency.value = 240;
+    g.gain.value = 0.02;
+    lfo.type = 'sine'; lfo.frequency.value = 0.13; lg.gain.value = 0.012;
+    lfo.connect(lg); lg.connect(g.gain);
+    o1.connect(lp); o2.connect(lp); lp.connect(g); g.connect(master);
+    o1.start(); o2.start(); lfo.start();
+  }catch(e){}
+}
+function sMove(){ tone('sawtooth', 300, 190, 0.09, 0.05, 0, 700); }        // 移动短嗡
+function sBlocked(){ tone('square', 120, 100, 0.05, 0.04, 0, 300); }       // 撞闭室
+function sDeliver(){                                                       // 送达上行琶音
+  var f = [523, 659, 784, 1047];
+  for(var i = 0; i < f.length; i++) tone('sine', f[i], 0, 0.16, 0.14, i * 0.09);
+}
+function sPickup(){ tone('sine', 392, 523, 0.12, 0.12, 0, 0); tone('sine', 523, 659, 0.12, 0.12, 0.1, 0); }
+function sSeason(){ tone('sine', 70, 48, 1.4, 0.18, 0, 0); noiseSfx(0.8, 0.05, 0); } // 季节风鸣
+function sFail(){
+  var f = [392, 311, 247, 185];
+  for(var i = 0; i < f.length; i++) tone('triangle', f[i], 0, 0.3, 0.16, i * 0.18);
+}
+function sHit(){ noiseSfx(0.25, 0.25, 0); tone('square', 140, 70, 0.25, 0.15, 0, 500); }
+function sNectar(){ tone('sine', 880, 1400, 0.12, 0.1, 0, 0); }
+function sFlower(){ tone('triangle', 1047, 1568, 0.15, 0.1, 0, 0); }
+function toggleMute(){
+  G.muted = !G.muted;
+  if(master) master.gain.value = G.muted ? 0 : 0.35;
+  msg(G.muted ? '已静音 (M)' : '声音开启 (M)', '#dddddd');
+}
 
-  /* ---------- 输入 ---------- */
-  const keys = Object.create(null);
+/* ---------------- 订单 ---------------- */
+function newOrder(){
+  var num = G.deliveries + 1;
+  var diff = Math.floor(G.deliveries / 3);
+  var twoLeg = num >= 9 && Math.random() < 0.4;
+  var limit = Math.max(24, 42 - 3 * diff) + (twoLeg ? 12 : 0);
+  var minD = Math.min(6, 2 + Math.floor(diff / 2));
 
-  function handleEnter(){
-    ensureAudio();
-    if(state==="title" || state==="gameover" || state==="win"){
-      resetRun();
-    }else if(state==="daycomplete"){
-      nextDay();
-    }else if(state==="paused"){
-      state="play";
-    }
-  }
-
-  function togglePause(){
-    if(state==="play") state="paused";
-    else if(state==="paused") state="play";
-  }
-
-  function toggleMute(){
-    muted = !muted;
-    if(!muted){
-      ensureAudio();
-      tone(880,0.06,"sine",0.08);
-    }
-  }
-
-  window.addEventListener("keydown",(e)=>{
-    const k = e.key.toLowerCase();
-    if(["arrowup","arrowdown","arrowleft","arrowright"," "].includes(k)){
-      e.preventDefault();
-    }
-    keys[k] = true;
-    ensureAudio();
-
-    if(k==="enter") handleEnter();
-    else if(k==="p") togglePause();
-    else if(k==="m") toggleMute();
-    else if(k==="r") resetRun();
+  // 清空花蜜后重新布置
+  for(var key in cells){ cells[key].nectar = false; }
+  var target = pickCell(function(c, kk){
+    return c.type === 'normal' && !c.closed && kk !== CENTER && hexDist(c.q, c.r, 0, 0) >= minD;
   });
-
-  window.addEventListener("keyup",(e)=>{
-    keys[e.key.toLowerCase()] = false;
-  });
-
-  canvas.addEventListener("pointerdown",()=>{
-    ensureAudio();
-    if(state==="title" || state==="gameover" || state==="win"){
-      resetRun();
-    }else if(state==="daycomplete"){
-      nextDay();
-    }else if(state==="paused"){
-      state="play";
-    }
-  });
-
-  /* ---------- 游戏状态 ---------- */
-  let state = "title";           // title / play / paused / daycomplete / gameover / win
-  let time = 0;
-  let last = performance.now();
-
-  let score = 0;
-  let highScore = loadHighScore();
-
-  let day = 1;
-  const maxDay = 7;
-  let dayTarget = 3;
-  let delivered = 0;
-  let dayTimer = 0;
-  let dayDuration = 60;
-
-  let health = 3;
-  const maxHealth = 5;
-
-  let carrying = false;          // 是否 carrying 花蜜包裹
-  let hitCooldown = 0;
-  let gameOverReason = "";
-
-  let shakeT = 0;                // 屏幕震动剩余时间
-  let shakeMag = 0;
-
-  const player = {x:W/2,y:H-90,vx:0,vy:0,r:15};
-  const hive = {x:W/2,y:175,r:44};
-
-  const flowers = [];
-  const wasps = [];
-  const hazards = [];
-  const particles = [];
-  const floaters = [];
-
-  const clouds = [];
-  for(let i=0;i<7;i++){
-    clouds.push({
-      x:rand(-60,W+60),
-      y:rand(25,115),
-      s:rand(0.7,1.5),
-      p:rand(0,Math.PI*2)
+  if(!target) target = pickCell(function(c, kk){ return c.type === 'normal' && !c.closed && kk !== CENTER; }) || CENTER;
+  var waypoint = null;
+  if(twoLeg){
+    waypoint = pickCell(function(c, kk){
+      return c.type === 'normal' && !c.closed && kk !== target && kk !== CENTER &&
+             hexDist(c.q, c.r, 0, 0) >= 2 &&
+             hexDist(c.q, c.r, cells[target].q, cells[target].r) >= 2;
     });
+    if(!waypoint) twoLeg = false;
   }
+  // 花蜜
+  var used = {}; used[CENTER] = 1; used[target] = 1;
+  if(waypoint) used[waypoint] = 1;
+  var nCount = 3 + Math.min(3, diff);
+  for(var i = 0; i < nCount; i++){
+    var nk = pickCell(function(c, kk){ return c.type === 'normal' && !c.closed && !used[kk]; });
+    if(!nk) break;
+    cells[nk].nectar = true; used[nk] = 1;
+  }
+  G.carrying = false;
+  G.order = { num:num, twoLeg:twoLeg, waypoint:waypoint, target:target,
+              phase:'pickup', timeLeft:limit, limit:limit, flowerGot:{}, flash:0 };
+  syncWasps();
+  G.hintPath = null; G.hintT = 0;
+}
 
-  /* ---------- 生成器 ---------- */
-  function spawnParticles(x,y,color,count=10,speed=130){
-    for(let i=0;i<count;i++){
-      const a = rand(0,Math.PI*2);
-      const sp = rand(speed*0.25,speed);
-      particles.push({
-        x,y,
-        vx:Math.cos(a)*sp,
-        vy:Math.sin(a)*sp,
-        life:rand(0.35,0.8),
-        maxLife:0.8,
-        size:rand(2,5),
-        color
-      });
+/* ---------------- 黄蜂 ---------------- */
+function newWasp(){
+  var key = pickCell(function(c, kk){
+    return c.type === 'normal' && !c.closed && kk !== CENTER && hexDist(c.q, c.r, 0, 0) >= 3;
+  });
+  if(!key) key = k(3, 1);
+  var p = parseKey(key);
+  return { fq:p.q, fr:p.r, tq:p.q, tr:p.r, moveT:1, dur:0.5,
+           wait:0.5 + Math.random() * 0.4, cell:key, lastDir:null };
+}
+function syncWasps(){
+  var want = G.deliveries >= 9 ? Math.min(3, 1 + Math.floor((G.deliveries - 9) / 4)) : 0;
+  while(G.wasps.length > want) G.wasps.pop();
+  while(G.wasps.length < want) G.wasps.push(newWasp());
+}
+function waspStep(w){
+  var cur = parseKey(w.cell);
+  var opts = [];
+  for(var i = 0; i < DIRS.length; i++){
+    var nk = k(cur.q + DIRS[i][0], cur.r + DIRS[i][1]);
+    var c = cells[nk];
+    if(c && !c.closed && c.type !== 'rock') opts.push([nk, DIRS[i]]);
+  }
+  if(!opts.length) return;
+  var pick = null;
+  if(w.lastDir && Math.random() < 0.6){
+    var nk2 = k(cur.q + w.lastDir[0], cur.r + w.lastDir[1]);
+    for(var j = 0; j < opts.length; j++){ if(opts[j][0] === nk2){ pick = opts[j]; break; } }
+  }
+  if(!pick) pick = opts[Math.floor(Math.random() * opts.length)];
+  var p = parseKey(pick[0]);
+  w.fq = cur.q; w.fr = cur.r; w.tq = p.q; w.tr = p.r;
+  w.moveT = 0; w.dur = 0.5; w.cell = pick[0]; w.lastDir = pick[1];
+}
+function relocateWasp(w){
+  var bc = parseKey(bee.cell);
+  var key = pickCell(function(c, kk){
+    return c.type === 'normal' && !c.closed && hexDist(c.q, c.r, bc.q, bc.r) >= 3;
+  });
+  if(!key) key = CENTER;
+  var p = parseKey(key);
+  w.fq = p.q; w.fr = p.r; w.tq = p.q; w.tr = p.r;
+  w.moveT = 1; w.cell = key; w.wait = 0.6; w.lastDir = null;
+}
+function waspHit(w){
+  G.hits++;
+  G.invulnT = 1.6; G.shakeT = 0.35;
+  if(G.order) G.order.timeLeft = Math.max(0.1, G.order.timeLeft - 8);
+  sHit();
+  var bp = entPx(bee);
+  burst(bp.x, bp.y, 14, '255,90,80', 2.2);
+  msg('被黄蜂袭击！-8s（' + G.hits + '/3）', '#ff6a6a');
+  relocateWasp(w);
+  if(G.hits >= 3) gameOver('wasp');
+}
+function updateWasps(dt){
+  for(var i = 0; i < G.wasps.length; i++){
+    if(G.state !== 'playing') return;
+    var w = G.wasps[i];
+    if(w.moveT < 1){
+      w.moveT += dt / w.dur;
+      if(w.moveT >= 1){ w.moveT = 1; w.wait = 0.25 + Math.random() * 0.45; }
+    } else {
+      w.wait -= dt;
+      if(w.wait <= 0) waspStep(w);
+    }
+    var bp = entPx(bee), wp = entPx(w);
+    var dd = Math.sqrt((bp.x - wp.x) * (bp.x - wp.x) + (bp.y - wp.y) * (bp.y - wp.y));
+    if(dd < 0.55 && G.invulnT <= 0) waspHit(w);
+  }
+}
+
+/* ---------------- 季节系统 ---------------- */
+function changeSeason(){
+  G.seasonIdx = (G.seasonIdx + 1) % 4;
+  G.seasonCount++;
+  G.seasonTimer = SEASON_LEN;
+  var si = G.seasonIdx;
+  // 基础开合：岩石恒闭；花路只在绽放季开启；普通巢室先全开
+  for(var key in cells){
+    var c = cells[key];
+    if(c.type === 'rock'){ c.closed = true; }
+    else if(c.type === 'flower'){ c.closed = (c.bloom !== si); }
+    else { c.closed = false; }
+  }
+  // 季节性闭合：随局数增多（春极少，之后每季 +）
+  var frac = si === 0 ? 0.03 : Math.min(0.42, 0.10 + 0.045 * G.seasonCount);
+  var goal = goalKey();
+  var normals = [];
+  for(var key2 in cells){
+    var c2 = cells[key2];
+    if(c2.type === 'normal' && key2 !== CENTER && !isGoalKey(key2)) normals.push(key2);
+  }
+  shuffle(normals);
+  var want = Math.floor(normals.length * frac), done = 0;
+  for(var i = 0; i < normals.length; i++){
+    if(done >= want) break;
+    var c3 = cells[normals[i]];
+    c3.closed = true;
+    // 保证中心到当前目标连通，否则放弃关闭
+    if(!pathExists(CENTER, goal)){ c3.closed = false; }
+    else done++;
+  }
+  // 闭合巢室把蜂弹出至最近开启巢室
+  if(cells[bee.cell] && cells[bee.cell].closed) popBee();
+  for(var j = 0; j < G.wasps.length; j++){
+    if(cells[G.wasps[j].cell] && cells[G.wasps[j].cell].closed) relocateWasp(G.wasps[j]);
+  }
+  G.hintPath = null; G.hintT = 0;
+  var sc = SEASONS[si];
+  G.flashT = 0.8; G.flashColor = sc.r + ',' + sc.g + ',' + sc.b;
+  sSeason();
+  msg('季节更替：' + sc.name, 'rgb(' + sc.r + ',' + sc.g + ',' + sc.b + ')');
+  // 手中包裹未送达：连击清零并扣减时限
+  if(G.order && G.order.phase !== 'pickup'){
+    G.combo = 0;
+    G.order.timeLeft = Math.max(0.1, G.order.timeLeft - 5);
+    G.order.flash = 0.9;
+    msg('包裹未送达！连击清零 -5s', '#ff6a6a');
+  }
+}
+function popBee(){
+  var cur = parseKey(bee.cell);
+  var old = entPx(bee);
+  var best = null, bd = 1e9;
+  for(var key in cells){
+    var c = cells[key];
+    if(c.closed) continue;
+    var d = hexDist(cur.q, cur.r, c.q, c.r);
+    if(d < bd){ bd = d; best = key; }
+  }
+  if(best){
+    var p = cellPx(best);
+    burst(old.x, old.y, 10, '200,170,110', 1.6);
+    setBeeCell(best);
+    burst(p.x, p.y, 10, '255,220,150', 1.4);
+    sBlocked();
+    msg('被蜡盖弹出至最近巢室！', '#e8cf9a');
+  }
+}
+function setBeeCell(key){
+  var p = parseKey(key);
+  bee.fq = p.q; bee.fr = p.r; bee.tq = p.q; bee.tr = p.r;
+  bee.moveT = 1; bee.cell = key;
+}
+
+/* ---------------- 移动 ---------------- */
+function tryMove(dq, dr){
+  if(G.state !== 'playing' || G.paused) return;
+  if(bee.moveT < 1) return;
+  bee.ang = Math.atan2(SQ3 * (dr + dq / 2), 1.5 * dq);
+  var cur = parseKey(bee.cell);
+  var nk = k(cur.q + dq, cur.r + dr);
+  var c = cells[nk];
+  if(!c || c.closed){ sBlocked(); return; }
+  bee.fq = cur.q; bee.fr = cur.r;
+  bee.tq = cur.q + dq; bee.tr = cur.r + dr;
+  bee.moveT = 0; bee.cell = nk;
+  sMove();
+  var p = entPx(bee);
+  burst(p.x, p.y, 2, '220,190,130', 0.7);
+}
+function onBeeArrive(){
+  var c = cells[bee.cell];
+  if(!c) return;
+  var p = entPx(bee);
+  if(c.nectar){
+    c.nectar = false;
+    if(G.order) G.order.timeLeft += 8;
+    sNectar();
+    burst(p.x, p.y, 8, '160,230,255', 1.4);
+    msg('花蜜 +8s', '#9fe8ff');
+  }
+  if(c.type === 'flower' && c.bloom === G.seasonIdx && G.order && !G.order.flowerGot[bee.cell]){
+    G.order.flowerGot[bee.cell] = true;
+    G.score += 50;
+    sFlower();
+    burst(p.x, p.y, 10, '255,150,200', 1.6);
+    msg('花路捷径 +50', '#ff9fd0');
+  }
+}
+
+/* ---------------- 订单推进 / 结算 ---------------- */
+function checkGoals(){
+  if(!G.order || bee.moveT < 1) return;
+  var o = G.order;
+  var p = entPx(bee);
+  if(o.phase === 'pickup' && !G.carrying && bee.cell === CENTER){
+    G.carrying = true;
+    o.phase = o.twoLeg ? 'leg0' : 'deliver';
+    sPickup();
+    burst(p.x, p.y, 12, '255,215,110', 1.6);
+    msg('已拾取花粉包裹！', '#ffe9a8');
+  } else if(o.phase === 'leg0' && G.carrying && bee.cell === o.waypoint){
+    o.phase = 'deliver';
+    sPickup();
+    burst(p.x, p.y, 10, '140,230,255', 1.5);
+    msg('中转确认，前往终点！', '#8fe0ff');
+  } else if(o.phase === 'deliver' && G.carrying && bee.cell === o.target){
+    deliver();
+  }
+}
+function deliver(){
+  var o = G.order;
+  G.combo++;
+  if(G.combo > G.maxCombo) G.maxCombo = G.combo;
+  var mult = Math.min(3, 1 + 0.5 * (G.combo - 1));
+  var gained = Math.round(100 * mult) + Math.floor(Math.max(0, o.timeLeft)) * 2;
+  G.score += gained;
+  G.deliveries++;
+  var p = cellPx(o.target);
+  burst(p.x, p.y, 22, '255,213,110', 2.2);
+  sDeliver();
+  msg('送达 +' + gained + '（x' + mult.toFixed(1) + '）', '#ffd76a');
+  newOrder();
+}
+function showHint(){
+  if(!G.order) return;
+  var path = bfsPath(bee.cell, goalKey());
+  if(path){ G.hintPath = path; G.hintT = 2.5; }
+}
+
+/* ---------------- 胜负 / 记录 ---------------- */
+function getRecords(){
+  try{
+    return {
+      best: +(localStorage.getItem('hx_bee_best') || 0),
+      combo: +(localStorage.getItem('hx_bee_combo') || 0),
+      deli: +(localStorage.getItem('hx_bee_deli') || 0)
+    };
+  }catch(e){ return { best:0, combo:0, deli:0 }; }
+}
+function saveRecords(){
+  G.newBest = { score:false, combo:false, deli:false };
+  try{
+    var b = +(localStorage.getItem('hx_bee_best') || 0);
+    if(G.score > b){ localStorage.setItem('hx_bee_best', String(G.score)); G.newBest.score = true; }
+    b = +(localStorage.getItem('hx_bee_combo') || 0);
+    if(G.maxCombo > b){ localStorage.setItem('hx_bee_combo', String(G.maxCombo)); G.newBest.combo = true; }
+    b = +(localStorage.getItem('hx_bee_deli') || 0);
+    if(G.deliveries > b){ localStorage.setItem('hx_bee_deli', String(G.deliveries)); G.newBest.deli = true; }
+  }catch(e){}
+}
+function gameOver(reason){
+  G.state = 'gameover';
+  G.overReason = reason;
+  sFail();
+  saveRecords();
+}
+function startGame(){
+  G.state = 'playing'; G.paused = false;
+  G.t = 0; G.seasonIdx = 0; G.seasonCount = 0; G.seasonTimer = SEASON_LEN;
+  G.score = 0; G.combo = 0; G.maxCombo = 0; G.deliveries = 0; G.hits = 0;
+  G.particles.length = 0; G.messages.length = 0; G.wasps.length = 0;
+  G.invulnT = 0; G.flashT = 0; G.shakeT = 0;
+  G.hintPath = null; G.hintT = 0; G.trailTimer = 0;
+  springMap();
+  setBeeCell(CENTER);
+  bee.ang = 0;
+  G.order = null;
+  newOrder();
+  msg('春季：巢室基本全开，前往中心拾取包裹', '#bfe8a0');
+}
+
+/* ---------------- 主更新 ---------------- */
+function update(dt){
+  G.titleT += dt;
+  if(G.flashT > 0) G.flashT -= dt;
+  if(G.shakeT > 0) G.shakeT -= dt;
+  if(G.invulnT > 0) G.invulnT -= dt;
+  updateParticles(dt);
+  updateMessages(dt);
+  if(G.state !== 'playing' || G.paused) return;
+
+  G.t += dt;
+  // 季节计时
+  G.seasonTimer -= dt;
+  if(G.seasonTimer <= 0) changeSeason();
+  // 巢盖开合动画
+  for(var key in cells){
+    var c = cells[key];
+    if(c.closed){ if(c.cap < 1) c.cap = Math.min(1, c.cap + dt * 3); }
+    else { if(c.cap > 0) c.cap = Math.max(0, c.cap - dt * 3); }
+  }
+  // 蜂补间与连续按键移动
+  if(bee.moveT < 1){
+    bee.moveT += dt / MOVE_DUR;
+    if(bee.moveT >= 1){ bee.moveT = 1; onBeeArrive(); }
+  } else {
+    for(var i = 0; i < MOVE_CODES.length; i++){
+      var cd = MOVE_CODES[i];
+      if(heldKeys[cd]){ tryMove(CODE_DIR[cd][0], CODE_DIR[cd][1]); break; }
     }
   }
-
-  function spawnFloater(text,x,y,color="#ffe08a"){
-    floaters.push({text,x,y,life:1.25,color});
+  checkGoals();
+  // 订单时限
+  if(G.order){
+    if(G.order.flash > 0) G.order.flash -= dt;
+    G.order.timeLeft -= dt;
+    if(G.order.timeLeft <= 0){ gameOver('time'); return; }
   }
+  if(G.hintT > 0) G.hintT -= dt;
+  updateWasps(dt);
+  // 包裹拖尾粒子
+  if(G.carrying){
+    G.trailTimer -= dt;
+    if(G.trailTimer <= 0){
+      var bp = entPx(bee);
+      G.particles.push({ x:bp.x + (Math.random()-0.5)*0.15, y:bp.y + (Math.random()-0.5)*0.15,
+                         vx:(Math.random()-0.5)*0.3, vy:(Math.random()-0.5)*0.3,
+                         life:0.45, max:0.45, color:'255,215,120', size:0.055 });
+      G.trailTimer = 0.05;
+    }
+  }
+}
 
-  function spawnFlowers(){
-    const count = 6 + Math.min(5,day);
-    const palette = ["#ff6f91","#ffd166","#8ecae6","#c77dff"];
-    let guard = 0;
-    while(flowers.length<count && guard<400){
-      guard++;
-      const x = rand(70,W-70);
-      const y = rand(235,H-55);
-      let ok = dist(x,y,hive.x,hive.y) > 125;
-      for(const f of flowers){
-        if(dist(x,y,f.x,f.y)<75){
-          ok = false;
-          break;
-        }
+/* ---------------- 绘制 ---------------- */
+function layout(){
+  var xHalf = 1.5 * MAP_R + 1.15;
+  var yHalf = SQ3 * (MAP_R + 0.5) + 0.4;
+  var availH = H - (G.state === 'playing' ? 118 : 0);
+  var S = Math.min((W - 24) / (2 * xHalf), (availH - 16) / (2 * yHalf));
+  if(S <= 0) S = 10;
+  return { S:S, cx:W / 2, cy:(G.state === 'playing' ? H * 0.5 + 40 : H * 0.53) };
+}
+function hexPath(x, y, s){
+  ctx.beginPath();
+  for(var i = 0; i < 6; i++){
+    var a = Math.PI / 3 * i;
+    var px = x + Math.cos(a) * s, py = y + Math.sin(a) * s;
+    if(i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+}
+function drawCells(){
+  var si = G.seasonIdx;
+  for(var key in cells){
+    var c = cells[key];
+    var p = cellPx(key);
+    if(c.closed){
+      // 闭合巢室：暗色蜡盖
+      hexPath(p.x, p.y, 0.95);
+      ctx.fillStyle = '#1c1207'; ctx.fill();
+      ctx.lineWidth = 0.06;
+      ctx.strokeStyle = 'rgba(140,105,55,' + (0.35 + 0.4 * c.cap) + ')'; ctx.stroke();
+      if(c.cap > 0.05){
+        hexPath(p.x, p.y, 0.78);
+        ctx.fillStyle = 'rgba(101,72,35,' + (c.cap * 0.85) + ')'; ctx.fill();
+        hexPath(p.x, p.y, 0.52);
+        ctx.fillStyle = 'rgba(140,102,50,' + (c.cap * 0.5) + ')'; ctx.fill();
       }
-      if(!ok) continue;
-      flowers.push({
-        x,y,
-        r:20,
-        phase:rand(0,Math.PI*2),
-        hasNectar:true,
-        regrow:0,
-        color:palette[flowers.length % palette.length]
-      });
-    }
-  }
-
-  function spawnWasps(){
-    const count = 1 + Math.floor(day*0.8);
-    let guard = 0;
-    while(wasps.length<count && guard<400){
-      guard++;
-      const x = rand(70,W-70);
-      const y = rand(235,H-70);
-      let ok = dist(x,y,hive.x,hive.y)>180;
-      ok = ok && dist(x,y,player.x,player.y)>130;
-      for(const w of wasps){
-        if(dist(x,y,w.homeX,w.homeY)<95){
-          ok = false;
-          break;
-        }
-      }
-      if(!ok) continue;
-      wasps.push({
-        x,y,
-        homeX:x,
-        homeY:y,
-        wobble:rand(0,Math.PI*2),
-        r:16
-      });
-    }
-  }
-
-  function spawnHazards(){
-    if(day < 3) return;
-    const count = Math.min(4,day-2);
-    for(let i=0;i<count;i++){
-      const dir = Math.random()<0.5 ? -1 : 1;
-      const w = rand(155,225);
-      const x = dir>0 ? rand(-420,W-120) : rand(120,W+320);
-      hazards.push({
-        x,
-        y:rand(245,H-85),
-        w,
-        h:rand(72,110),
-        dir,
-        speed:rand(55,90)+day*6
-      });
-    }
-  }
-
-  /* ---------- 回合 / 流程 ---------- */
-  function startDay(){
-    carrying = false;            // 关键：每天开始时明确初始化 carrying
-    delivered = 0;
-    dayDuration = Math.max(36,64-(day-1)*4);
-    dayTimer = dayDuration;
-    dayTarget = 2 + day;
-
-    flowers.length = 0;
-    wasps.length = 0;
-    hazards.length = 0;
-    particles.length = 0;
-    floaters.length = 0;
-
-    player.x = hive.x;
-    player.y = hive.y + 88;
-    player.vx = 0;
-    player.vy = 0;
-
-    hitCooldown = 0;
-    shakeT = 0;
-    shakeMag = 0;
-
-    spawnFlowers();
-    spawnWasps();
-    spawnHazards();
-
-    state = "play";
-    sfxDayStart();
-    spawnFloater(`第 ${day} 天 · 目标 ${dayTarget} 单`,W/2,H/2-70,"#ffe08a");
-  }
-
-  function resetRun(){
-    score = 0;
-    health = 3;
-    day = 1;
-    gameOverReason = "";
-    startDay();
-  }
-
-  function nextDay(){
-    day++;
-    startDay();
-  }
-
-  function completeDay(){
-    score += Math.max(0,Math.floor(dayTimer))*5;
-    if(score>highScore){
-      highScore = score;
-      saveHighScore();
-    }
-    if(day >= maxDay){
-      endRun("蜂巢快递全部送达",true);
-    }else{
-      state = "daycomplete";
-      sfxDayStart();
-    }
-  }
-
-  function endRun(reason,won=false){
-    gameOverReason = reason;
-    if(score>highScore){
-      highScore = score;
-      saveHighScore();
-    }
-    state = won ? "win" : "gameover";
-    if(won) sfxWin();
-    else sfxGameOver();
-  }
-
-  /* ---------- 更新 ---------- */
-  function updateParticles(dt){
-    for(let i=particles.length-1;i>=0;i--){
-      const p = particles[i];
-      p.life -= dt;
-      p.x += p.vx*dt;
-      p.y += p.vy*dt;
-      p.vx *= Math.exp(-2.4*dt);
-      p.vy *= Math.exp(-2.4*dt);
-      if(p.life<=0) particles.splice(i,1);
-    }
-  }
-
-  function updateFloaters(dt){
-    for(let i=floaters.length-1;i>=0;i--){
-      const f = floaters[i];
-      f.life -= dt;
-      f.y -= 28*dt;
-      if(f.life<=0) floaters.splice(i,1);
-    }
-  }
-
-  function updatePlay(dt){
-    // 剩余时间
-    dayTimer -= dt;
-    if(dayTimer<=0){
-      dayTimer = 0;
-      endRun("时间耗尽");
-      return;
-    }
-
-    // 风带：第 3 天解锁，会持续推动玩家
-    for(const h of hazards){
-      h.x += h.dir*h.speed*dt;
-      if(h.dir>0 && h.x>W+60) h.x = -h.w-60;
-      if(h.dir<0 && h.x+h.w<-60) h.x = W+60;
-
-      const withinX = player.x > h.x-10 && player.x < h.x+h.w+10;
-      const withinY = Math.abs(player.y-h.y) < h.h*0.5+player.r;
-      if(withinX && withinY){
-        player.vx += h.dir*310*dt;
-      }
-    }
-
-    // 玩家移动
-    const ix = (keys.arrowright || keys.d ? 1:0) - (keys.arrowleft || keys.a ? 1:0);
-    const iy = (keys.arrowdown || keys.s ? 1:0) - (keys.arrowup || keys.w ? 1:0);
-    let ax = ix, ay = iy;
-    if(ax!==0 && ay!==0){
-      ax *= 0.7071;
-      ay *= 0.7071;
-    }
-    const accel = 1650;
-    player.vx += ax*accel*dt;
-    player.vy += ay*accel*dt;
-
-    const damp = Math.exp(-5.5*dt);
-    player.vx *= damp;
-    player.vy *= damp;
-
-    const maxSpeed = 305;
-    const sp = Math.hypot(player.vx,player.vy);
-    if(sp>maxSpeed){
-      player.vx = player.vx/sp*maxSpeed;
-      player.vy = player.vy/sp*maxSpeed;
-    }
-
-    player.x += player.vx*dt;
-    player.y += player.vy*dt;
-
-    if(player.x<26){player.x=26; player.vx*=-0.3;}
-    if(player.x>W-26){player.x=W-26; player.vx*=-0.3;}
-    if(player.y<105){player.y=105; player.vy*=-0.3;}
-    if(player.y>H-30){player.y=H-30; player.vy*=-0.3;}
-
-    hitCooldown = Math.max(0,hitCooldown-dt);
-
-    // 花朵：花蜜恢复与拾取
-    for(const f of flowers){
-      if(!f.hasNectar){
-        f.regrow -= dt;
-        if(f.regrow<=0) f.hasNectar = true;
-      }
-    }
-
-    if(!carrying){
-      for(const f of flowers){
-        if(f.hasNectar && dist(player.x,player.y,f.x,f.y) < f.r+player.r+4){
-          carrying = true;
-          f.hasNectar = false;
-          f.regrow = rand(4,7);
-          sfxPickup();
-          spawnParticles(f.x,f.y,f.color,14,150);
-          spawnFloater("已装载花蜜",f.x,f.y-26,"#ffe08a");
-          break;
-        }
-      }
-    }
-
-    // 送达蜂巢
-    if(carrying && dist(player.x,player.y,hive.x,hive.y) < hive.r+player.r+4){
-      carrying = false;
-      delivered++;
-      score += 100 + day*10 + Math.max(0,Math.floor(dayTimer));
-      sfxDeliver();
-      spawnParticles(hive.x,hive.y+14,"#ffd166",18,180);
-      spawnFloater(`送达 +${100+day*10}`,hive.x,hive.y+58,"#9be564");
-
-      if(delivered>0 && delivered%3===0 && health<maxHealth){
-        health++;
-        spawnFloater("体力恢复 +1",player.x,player.y-30,"#9be564");
-      }
-
-      if(delivered>=dayTarget){
-        completeDay();
-        return;
-      }
-    }
-
-    // 胡蜂 AI 与碰撞
-    for(const w of wasps){
-      w.wobble += dt*(1.55+day*0.08);
-      const dp = dist(player.x,player.y,w.x,w.y);
-      const chaseRange = 175 + day*8;
-      let tx,ty;
-      if(dp < chaseRange){
-        tx = player.x;
-        ty = player.y;
-      }else{
-        tx = w.homeX + Math.cos(w.wobble)*90;
-        ty = w.homeY + Math.sin(w.wobble*1.25)*62;
-      }
-      const follow = dp < chaseRange ? 1.75+day*0.08 : 1.0;
-      const k = Math.min(1,follow*dt);
-      w.x += (tx-w.x)*k;
-      w.y += (ty-w.y)*k;
-      w.x = clamp(w.x,40,W-40);
-      w.y = clamp(w.y,205,H-45);
-
-      if(hitCooldown<=0 && dist(player.x,player.y,w.x,w.y) < w.r+player.r-4){
-        health--;
-        hitCooldown = 1.15;
-        shakeT = 0.4;
-        shakeMag = 9;
-        sfxHit();
-        spawnParticles(player.x,player.y,"#ff5d5d",16,180);
-
-        const ang = Math.atan2(player.y-w.y,player.x-w.x);
-        player.vx = Math.cos(ang)*265;
-        player.vy = Math.sin(ang)*265;
-
-        if(carrying){
-          carrying = false;
-          spawnFloater("花蜜掉落！",player.x,player.y-34,"#ff8a8a");
-        }
-
-        if(health<=0){
-          endRun("快递蜂被蛰倒");
-          return;
-        }
-      }
-    }
-  }
-
-  function update(dt){
-    time += dt;
-
-    if(shakeT>0){
-      shakeT = Math.max(0,shakeT-dt);
-    }
-
-    updateParticles(dt);
-    updateFloaters(dt);
-
-    if(state==="play"){
-      updatePlay(dt);
-    }
-  }
-
-  /* ---------- 绘制辅助 ---------- */
-  function roundRectPath(x,y,w,h,r){
-    r = Math.min(r,Math.abs(w)*0.5,Math.abs(h)*0.5);
-    ctx.beginPath();
-    ctx.moveTo(x+r,y);
-    ctx.lineTo(x+w-r,y);
-    ctx.quadraticCurveTo(x+w,y,x+w,y+r);
-    ctx.lineTo(x+w,y+h-r);
-    ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
-    ctx.lineTo(x+r,y+h);
-    ctx.quadraticCurveTo(x,y+h,x,y+h-r);
-    ctx.lineTo(x,y+r);
-    ctx.quadraticCurveTo(x,y,x+r,y);
-    ctx.closePath();
-  }
-
-  /* ---------- 绘制 ---------- */
-  function drawCloud(x,y,s){
-    ctx.save();
-    ctx.translate(x,y);
-    ctx.scale(s,s);
-    ctx.fillStyle="rgba(255,255,255,0.72)";
-    ctx.beginPath();
-    ctx.arc(-22,0,16,0,Math.PI*2);
-    ctx.arc(0,-9,20,0,Math.PI*2);
-    ctx.arc(24,2,15,0,Math.PI*2);
-    ctx.arc(2,10,18,0,Math.PI*2);
-    ctx.fill();
-    ctx.restore();
-  }
-
-  function drawBackdrop(){
-    const sky = ctx.createLinearGradient(0,0,0,175);
-    sky.addColorStop(0,"#8fd3ff");
-    sky.addColorStop(1,"#e9f8d8");
-    ctx.fillStyle = sky;
-    ctx.fillRect(0,0,W,180);
-
-    // 太阳
-    ctx.save();
-    ctx.globalAlpha = 0.9;
-    ctx.fillStyle = "#fff3b0";
-    ctx.beginPath();
-    ctx.arc(685,68,38,0,Math.PI*2);
-    ctx.fill();
-    ctx.globalAlpha = 0.16;
-    ctx.beginPath();
-    ctx.arc(685,68,66+Math.sin(time*1.6)*5,0,Math.PI*2);
-    ctx.fill();
-    ctx.restore();
-
-    for(const c of clouds){
-      drawCloud(c.x+Math.sin(time*0.08+c.p)*16,c.y,c.s);
-    }
-
-    // 草地
-    const ground = ctx.createLinearGradient(0,170,0,H);
-    ground.addColorStop(0,"#7fc86a");
-    ground.addColorStop(0.45,"#5ea65b");
-    ground.addColorStop(1,"#3d7d4f");
-    ctx.fillStyle = ground;
-    ctx.fillRect(0,170,W,H-170);
-
-    // 远处草丛
-    for(let i=0;i<130;i++){
-      const x = hashN(i*2.17)*W;
-      const y = 190 + hashN(i*5.31+2.2)*(H-190);
-      const sway = Math.sin(time*1.35+i)*3.2;
-      ctx.strokeStyle = "rgba(38,84,44,0.35)";
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(x,y);
-      ctx.quadraticCurveTo(x+sway,y-9,x+sway*1.8,y-17);
-      ctx.stroke();
-    }
-  }
-
-  function drawHazards(){
-    for(const h of hazards){
-      const a = 0.17 + 0.05*Math.sin(time*4.2+h.y*0.05);
-      ctx.fillStyle = h.dir>0 ? `rgba(255,255,255,${a})` : `rgba(210,235,255,${a})`;
-      roundRectPath(h.x,h.y-h.h*0.5,h.w,h.h,18);
-      ctx.fill();
-
-      // 风向箭头
-      ctx.strokeStyle = "rgba(255,255,255,0.5)";
-      ctx.lineWidth = 2.5;
-      const arrows = Math.max(2,Math.floor(h.w/60));
-      for(let i=0;i<arrows;i++){
-        const px = h.x + 24 + i*(h.w-40)/Math.max(1,arrows-1);
-        const py = h.y + Math.sin(time*3+i+h.y)*8;
+      if(c.type === 'rock'){
+        // 岩蜡纹路
+        ctx.strokeStyle = 'rgba(90,66,34,0.9)'; ctx.lineWidth = 0.05;
         ctx.beginPath();
-        ctx.moveTo(px-h.dir*10,py);
-        ctx.lineTo(px+h.dir*10,py);
-        ctx.lineTo(px+h.dir*4,py-5);
-        ctx.moveTo(px+h.dir*10,py);
-        ctx.lineTo(px+h.dir*4,py+5);
+        ctx.moveTo(p.x - 0.35, p.y - 0.1); ctx.lineTo(p.x + 0.1, p.y + 0.12);
+        ctx.moveTo(p.x - 0.1, p.y - 0.32); ctx.lineTo(p.x + 0.3, p.y - 0.02);
         ctx.stroke();
       }
-    }
-  }
-
-  function drawHive(){
-    ctx.save();
-    ctx.translate(hive.x,hive.y);
-
-    if(carrying){
-      ctx.globalAlpha = 0.55+Math.sin(time*5)*0.15;
-      ctx.fillStyle="#ffd166";
-      ctx.beginPath();
-      ctx.arc(0,6,hive.r+18,0,Math.PI*2);
-      ctx.fill();
-      ctx.globalAlpha = 1;
-    }
-
-    // 蜂巢主体
-    ctx.fillStyle="#b98144";
-    roundRectPath(-46,-34,92,72,16);
-    ctx.fill();
-    ctx.strokeStyle="#8a5d31";
-    ctx.lineWidth=4;
-    ctx.stroke();
-
-    // 木质纹
-    ctx.strokeStyle="rgba(90,58,28,0.55)";
-    ctx.lineWidth=2;
-    for(let i=-1;i<=1;i++){
-      ctx.beginPath();
-      ctx.moveTo(-38,i*18);
-      ctx.lineTo(38,i*18);
-      ctx.stroke();
-    }
-
-    // 入口
-    ctx.fillStyle="#4a2f17";
-    ctx.beginPath();
-    ctx.arc(0,10,15,0,Math.PI*2);
-    ctx.fill();
-
-    // 招牌
-    ctx.fillStyle="#fdf6d8";
-    roundRectPath(-34,-62,68,22,6);
-    ctx.fill();
-    ctx.strokeStyle="#8a5d31";
-    ctx.lineWidth=2;
-    ctx.stroke();
-    ctx.fillStyle="#6b4a22";
-    ctx.font="bold 13px system-ui,sans-serif";
-    ctx.textAlign="center";
-    ctx.fillText("HIVE",0,-46);
-
-    ctx.restore();
-  }
-
-  function drawFlower(f){
-    ctx.save();
-    ctx.translate(f.x,f.y);
-
-    // 茎叶
-    ctx.strokeStyle="#3d7d4f";
-    ctx.lineWidth=4;
-    ctx.beginPath();
-    ctx.moveTo(0,6);
-    ctx.quadraticCurveTo(Math.sin(f.phase+time)*4,20,0,32);
-    ctx.stroke();
-    ctx.fillStyle="#4c9a5d";
-    ctx.beginPath();
-    ctx.ellipse(7,20,8,4,Math.sin(f.phase)*0.4,0,Math.PI*2);
-    ctx.fill();
-
-    // 花瓣
-    for(let i=0;i<6;i++){
-      const a = f.phase + time*0.35 + i*(Math.PI*2/6);
-      ctx.fillStyle=f.color;
-      ctx.beginPath();
-      ctx.ellipse(Math.cos(a)*13,Math.sin(a)*13,9,6.2,a,0,Math.PI*2);
-      ctx.fill();
-    }
-
-    // 花蜜核心
-    if(f.hasNectar){
-      const pulse = 0.75+Math.sin(time*4+f.phase)*0.25;
-      ctx.globalAlpha=0.9;
-      ctx.fillStyle="#fff0a8";
-      ctx.beginPath();
-      ctx.arc(0,0,8+pulse*2,0,Math.PI*2);
-      ctx.fill();
-      ctx.globalAlpha=1;
-      ctx.fillStyle="#c98f20";
-      ctx.beginPath();
-      ctx.arc(0,0,4.2,0,Math.PI*2);
-      ctx.fill();
-    }else{
-      ctx.fillStyle="#8a7355";
-      ctx.beginPath();
-      ctx.arc(0,0,6,0,Math.PI*2);
-      ctx.fill();
-    }
-
-    ctx.restore();
-  }
-
-  function drawWasp(w){
-    ctx.save();
-    ctx.translate(w.x,w.y);
-
-    // 翅膀
-    const flap = Math.sin(time*36+w.wobble)*0.7;
-    ctx.fillStyle="rgba(230,240,255,0.72)";
-    ctx.beginPath();
-    ctx.ellipse(-9,-13,10,5,-0.5-flap*0.3,0,Math.PI*2);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.ellipse(9,-13,10,5,0.5+flap*0.3,0,Math.PI*2);
-    ctx.fill();
-
-    // 身体
-    ctx.fillStyle="#ffcf4d";
-    ctx.beginPath();
-    ctx.ellipse(0,0,16,11,0,0,Math.PI*2);
-    ctx.fill();
-
-    // 花纹
-    ctx.fillStyle="#2d2417";
-    for(let i=-1;i<=1;i++){
-      ctx.beginPath();
-      ctx.ellipse(i*7,0,3.4,10,0,0,Math.PI*2);
-      ctx.fill();
-    }
-
-    // 尾针
-    ctx.fillStyle="#3a2c17";
-    ctx.beginPath();
-    ctx.moveTo(-14,0);
-    ctx.lineTo(-24,4);
-    ctx.lineTo(-14,6);
-    ctx.fill();
-
-    // 眼睛
-    ctx.fillStyle="#ff4d4d";
-    ctx.beginPath();
-    ctx.arc(10,-4,3.4,0,Math.PI*2);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.arc(10,4,3.4,0,Math.PI*2);
-    ctx.fill();
-
-    ctx.restore();
-  }
-
-  function drawPlayer(){
-    ctx.save();
-    ctx.translate(player.x,player.y);
-
-    if(hitCooldown>0 && Math.floor(time*20)%2===0){
-      ctx.globalAlpha = 0.55;
-    }
-
-    // 翅膀
-    const flap = Math.sin(time*42)*0.9;
-    ctx.fillStyle="rgba(235,245,255,0.8)";
-    ctx.beginPath();
-    ctx.ellipse(-10,-14,11,5.2,-0.55-flap*0.22,0,Math.PI*2);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.ellipse(10,-14,11,5.2,0.55+flap*0.22,0,Math.PI*2);
-    ctx.fill();
-
-    // 包裹
-    if(carrying){
-      ctx.fillStyle="#d8a35b";
-      roundRectPath(-8,8,16,13,3);
-      ctx.fill();
-      ctx.strokeStyle="#7c5627";
-      ctx.lineWidth=2;
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.moveTo(-8,14.5);
-      ctx.lineTo(8,14.5);
-      ctx.stroke();
-    }
-
-    // 身体
-    ctx.fillStyle="#ffce4d";
-    ctx.beginPath();
-    ctx.ellipse(0,0,17,12,0,0,Math.PI*2);
-    ctx.fill();
-    ctx.strokeStyle="#a97718";
-    ctx.lineWidth=2;
-    ctx.stroke();
-
-    // 条纹
-    ctx.fillStyle="#3a2c17";
-    ctx.beginPath();
-    ctx.ellipse(-6,0,3,9,0,0,Math.PI*2);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.ellipse(2,0,3.4,10,0,0,Math.PI*2);
-    ctx.fill();
-
-    // 脸与触角
-    ctx.fillStyle="#2b2013";
-    ctx.beginPath();
-    ctx.arc(13,-4,3.2,0,Math.PI*2);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.arc(13,4,3.2,0,Math.PI*2);
-    ctx.fill();
-
-    ctx.strokeStyle="#3a2c17";
-    ctx.lineWidth=2;
-    ctx.beginPath();
-    ctx.moveTo(14,-8);
-    ctx.quadraticCurveTo(20,-16,25,-13);
-    ctx.moveTo(14,8);
-    ctx.quadraticCurveTo(20,16,25,13);
-    ctx.stroke();
-
-    ctx.restore();
-  }
-
-  function drawParticles(){
-    for(const p of particles){
-      const a = clamp(p.life/p.maxLife,0,1);
-      ctx.globalAlpha = a;
-      ctx.fillStyle = p.color;
-      ctx.beginPath();
-      ctx.arc(p.x,p.y,p.size*a+1,0,Math.PI*2);
-      ctx.fill();
-    }
-    ctx.globalAlpha = 1;
-  }
-
-  function drawFloaters(){
-    ctx.textAlign="center";
-    for(const f of floaters){
-      const a = clamp(f.life/1.25,0,1);
-      ctx.globalAlpha=a;
-      ctx.font="bold 18px system-ui,sans-serif";
-      ctx.fillStyle="rgba(0,0,0,0.5)";
-      ctx.fillText(f.text,f.x+2,f.y+2);
-      ctx.fillStyle=f.color;
-      ctx.fillText(f.text,f.x,f.y);
-    }
-    ctx.globalAlpha=1;
-  }
-
-  function drawGuide(){
-    if(state!=="play" && state!=="paused") return;
-    let target = null;
-    let color = "#ffe08a";
-    if(carrying){
-      target = hive;
-      color = "#ffd166";
-    }else{
-      let best = Infinity;
-      for(const f of flowers){
-        if(!f.hasNectar) continue;
-        const d = dist(player.x,player.y,f.x,f.y);
-        if(d<best){
-          best=d;
-          target=f;
-          color="#c6f6a1";
+    } else {
+      // 开启巢室：蜡质径向渐变 + 季节色
+      var g2 = ctx.createRadialGradient(p.x, p.y - 0.08, 0.06, p.x, p.y, 1.0);
+      g2.addColorStop(0, 'rgba(255,246,214,0.85)');
+      g2.addColorStop(0.55, CELL_FILL[si]);
+      g2.addColorStop(1, 'rgba(120,88,40,0.55)');
+      hexPath(p.x, p.y, 0.94);
+      ctx.fillStyle = g2; ctx.fill();
+      ctx.lineWidth = 0.06;
+      ctx.strokeStyle = CELL_EDGE[si]; ctx.stroke();
+      hexPath(p.x, p.y - 0.06, 0.5);
+      ctx.lineWidth = 0.04;
+      ctx.strokeStyle = 'rgba(255,255,255,0.10)'; ctx.stroke();
+      // 花路装饰
+      if(c.type === 'flower'){
+        var blooming = (c.bloom === G.seasonIdx);
+        var fc = SEASONS[c.bloom];
+        var col = 'rgba(' + fc.r + ',' + fc.g + ',' + fc.b + ',';
+        for(var pi = 0; pi < 5; pi++){
+          var pa = pi / 5 * 6.283 + G.t * 0.3;
+          ctx.fillStyle = col + (blooming ? 0.95 : 0.4) + ')';
+          ctx.beginPath();
+          ctx.arc(p.x + Math.cos(pa) * 0.3, p.y + Math.sin(pa) * 0.3, 0.1, 0, 6.283);
+          ctx.fill();
+        }
+        ctx.fillStyle = 'rgba(255,240,180,0.9)';
+        ctx.beginPath(); ctx.arc(p.x, p.y, 0.08, 0, 6.283); ctx.fill();
+        if(blooming){
+          ctx.lineWidth = 0.05;
+          ctx.strokeStyle = col + (0.4 + 0.3 * Math.sin(G.t * 4 + c.pulse)) + ')';
+          ctx.beginPath(); ctx.arc(p.x, p.y, 0.62, 0, 6.283); ctx.stroke();
         }
       }
+      // 花蜜
+      if(c.nectar){
+        var bob = Math.sin(G.t * 3 + c.pulse) * 0.05;
+        ctx.fillStyle = 'rgba(255,210,122,0.95)';
+        ctx.beginPath(); ctx.arc(p.x, p.y + bob, 0.15, 0, 6.283); ctx.fill();
+        ctx.fillStyle = 'rgba(255,255,230,0.9)';
+        ctx.beginPath(); ctx.arc(p.x - 0.05, p.y + bob - 0.05, 0.045, 0, 6.283); ctx.fill();
+      }
     }
-    if(!target) return;
-
-    const a = Math.atan2(target.y-player.y,target.x-player.x);
-    const gx = player.x+Math.cos(a)*36;
-    const gy = player.y+Math.sin(a)*36;
-    const pulse = 0.7+Math.sin(time*6)*0.3;
-
-    ctx.save();
-    ctx.translate(gx,gy);
-    ctx.rotate(a);
-    ctx.globalAlpha=0.55+0.25*pulse;
-    ctx.fillStyle=color;
-    ctx.beginPath();
-    ctx.moveTo(10,0);
-    ctx.lineTo(-7,-7);
-    ctx.lineTo(-3,0);
-    ctx.lineTo(-7,7);
-    ctx.closePath();
-    ctx.fill();
-    ctx.restore();
-    ctx.globalAlpha=1;
   }
-
-  function drawHeart(x,y,filled){
+}
+function drawHint(){
+  if(G.hintT <= 0 || !G.hintPath) return;
+  var alpha = Math.min(1, G.hintT / 0.8);
+  ctx.save();
+  ctx.setLineDash([0.18, 0.14]);
+  ctx.lineDashOffset = -G.t * 0.8;
+  ctx.lineWidth = 0.08;
+  ctx.strokeStyle = 'rgba(255,225,140,' + alpha + ')';
+  ctx.beginPath();
+  for(var i = 0; i < G.hintPath.length; i++){
+    var p = cellPx(G.hintPath[i]);
+    if(i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+  }
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.restore();
+}
+function drawMarkers(){
+  var o = G.order;
+  if(!o) return;
+  // 拾取点：中心花粉包裹
+  if(o.phase === 'pickup'){
+    var p0 = cellPx(CENTER);
+    var pu = 0.5 + 0.5 * Math.sin(G.t * 4);
+    var g0 = ctx.createRadialGradient(p0.x, p0.y, 0.02, p0.x, p0.y, 0.45);
+    g0.addColorStop(0, 'rgba(255,230,140,' + (0.6 + 0.25 * pu) + ')');
+    g0.addColorStop(1, 'rgba(255,200,80,0)');
+    ctx.fillStyle = g0;
+    ctx.beginPath(); ctx.arc(p0.x, p0.y, 0.45, 0, 6.283); ctx.fill();
+    ctx.fillStyle = '#ffe9a8';
+    ctx.beginPath(); ctx.arc(p0.x, p0.y, 0.16 + 0.03 * pu, 0, 6.283); ctx.fill();
+  }
+  // 中转巢室
+  if(o.phase === 'leg0' && o.waypoint){
+    var p1 = cellPx(o.waypoint);
+    ctx.lineWidth = 0.08;
+    ctx.strokeStyle = 'rgba(140,230,255,' + (0.6 + 0.3 * Math.sin(G.t * 5)) + ')';
+    ctx.beginPath(); ctx.arc(p1.x, p1.y, 0.55 + 0.08 * Math.sin(G.t * 5), 0, 6.283); ctx.stroke();
+    ctx.fillStyle = '#8fe0ff';
+    ctx.beginPath(); ctx.arc(p1.x, p1.y, 0.14, 0, 6.283); ctx.fill();
+  }
+  // 目标巢室
+  var p2 = cellPx(o.target);
+  var active = (o.phase === 'deliver');
+  var col = active ? '255,215,110' : '150,150,160';
+  var al = active ? 0.85 : 0.4;
+  var rr = 0.6 + 0.08 * Math.sin(G.t * 4);
+  ctx.lineWidth = 0.09;
+  ctx.strokeStyle = 'rgba(' + col + ',' + al + ')';
+  ctx.beginPath(); ctx.arc(p2.x, p2.y, rr, 0, 6.283); ctx.stroke();
+  ctx.lineWidth = 0.05;
+  ctx.strokeStyle = 'rgba(' + col + ',' + (al * 0.6) + ')';
+  ctx.beginPath(); ctx.arc(p2.x, p2.y, rr * 0.68, 0, 6.283); ctx.stroke();
+  if(o.flash > 0){
+    ctx.fillStyle = 'rgba(255,60,50,' + (o.flash * 0.35) + ')';
+    hexPath(p2.x, p2.y, 0.94); ctx.fill();
+  }
+}
+function drawParticlesWorld(){
+  for(var i = 0; i < G.particles.length; i++){
+    var p = G.particles[i];
+    ctx.globalAlpha = Math.max(0, p.life / p.max);
+    ctx.fillStyle = 'rgba(' + p.color + ',1)';
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, 6.283); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+function drawBeeBody(x, y, ang, wing, wasp){
+  ctx.save();
+  ctx.translate(x, y); ctx.rotate(ang);
+  // 振翅（正弦缩放）
+  for(var s = -1; s <= 1; s += 2){
     ctx.save();
-    ctx.translate(x,y);
-    ctx.fillStyle = filled ? "#ff6b6b" : "rgba(255,255,255,0.22)";
-    ctx.strokeStyle = "rgba(0,0,0,0.45)";
+    ctx.translate(-0.05, 0.14 * s);
+    ctx.rotate(0.6 * s);
+    ctx.scale(1, 0.35 + 0.6 * wing);
+    ctx.fillStyle = wasp ? 'rgba(225,235,245,0.7)' : 'rgba(255,255,255,0.65)';
+    ctx.beginPath(); ctx.ellipse(0, 0, 0.30, 0.14, 0, 0, 6.283); ctx.fill();
+    ctx.restore();
+  }
+  // 身体
+  var bg = ctx.createLinearGradient(-0.32, 0, 0.32, 0);
+  if(wasp){ bg.addColorStop(0, '#e8b83a'); bg.addColorStop(1, '#caa02c'); }
+  else { bg.addColorStop(0, '#ffd257'); bg.addColorStop(1, '#f0a93a'); }
+  ctx.beginPath();
+  ctx.ellipse(0, 0, wasp ? 0.36 : 0.30, wasp ? 0.16 : 0.20, 0, 0, 6.283);
+  ctx.fillStyle = bg; ctx.fill();
+  // 条纹（裁剪）
+  ctx.save(); ctx.clip();
+  ctx.fillStyle = wasp ? '#181818' : '#4a3208';
+  ctx.fillRect(-0.12, -0.25, 0.10, 0.5);
+  ctx.fillRect(0.06, -0.25, 0.08, 0.5);
+  if(wasp) ctx.fillRect(-0.30, -0.25, 0.07, 0.5);
+  ctx.restore();
+  // 头
+  ctx.fillStyle = wasp ? '#222222' : '#3c2a0c';
+  ctx.beginPath(); ctx.arc(wasp ? 0.34 : 0.28, 0, 0.11, 0, 6.283); ctx.fill();
+  if(wasp){
+    ctx.fillStyle = '#ff5040';
+    ctx.beginPath();
+    ctx.arc(0.38, -0.04, 0.03, 0, 6.283);
+    ctx.arc(0.38, 0.04, 0.03, 0, 6.283);
+    ctx.fill();
+  }
+  // 尾针
+  ctx.fillStyle = wasp ? '#181818' : '#4a3208';
+  var tx = wasp ? -0.40 : -0.33;
+  ctx.beginPath();
+  ctx.moveTo(tx, 0); ctx.lineTo(tx - 0.12, -0.05); ctx.lineTo(tx - 0.12, 0.05);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+function drawSprites(){
+  // 黄蜂
+  for(var i = 0; i < G.wasps.length; i++){
+    var w = G.wasps[i];
+    var wp = entPx(w);
+    var wang = 0;
+    if(w.lastDir) wang = Math.atan2(SQ3 * (w.lastDir[1] + w.lastDir[0] / 2), 1.5 * w.lastDir[0]);
+    drawBeeBody(wp.x, wp.y, wang, Math.abs(Math.sin(G.t * 46)), true);
+  }
+  // 信使蜂
+  var bp = entPx(bee);
+  if(G.carrying){
+    var pu = 0.5 + 0.5 * Math.sin(G.t * 5);
+    var gg = ctx.createRadialGradient(bp.x, bp.y, 0.05, bp.x, bp.y, 0.5);
+    gg.addColorStop(0, 'rgba(255,220,130,' + (0.30 + 0.15 * pu) + ')');
+    gg.addColorStop(1, 'rgba(255,200,80,0)');
+    ctx.fillStyle = gg;
+    ctx.beginPath(); ctx.arc(bp.x, bp.y, 0.5, 0, 6.283); ctx.fill();
+  }
+  if(G.invulnT > 0 && Math.sin(G.t * 30) > 0) ctx.globalAlpha = 0.45;
+  drawBeeBody(bp.x, bp.y, bee.ang, Math.abs(Math.sin(G.t * 34)), false);
+  ctx.globalAlpha = 1;
+}
+function drawHUD(){
+  // 顶部信息带
+  ctx.fillStyle = 'rgba(10,6,2,0.45)';
+  ctx.fillRect(0, 0, W, 86);
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#ffe9b0';
+  ctx.font = 'bold 17px sans-serif';
+  ctx.fillText('得分 ' + G.score, 16, 30);
+  var mult = Math.min(3, 1 + 0.5 * Math.max(0, G.combo - 1));
+  ctx.font = '14px sans-serif';
+  ctx.fillStyle = G.combo > 0 ? '#ffd76a' : '#b8a67e';
+  ctx.fillText('连击 x' + mult.toFixed(1) + '（' + G.combo + ' 连）', 16, 54);
+  ctx.fillStyle = '#e8cf9a';
+  ctx.fillText('送达 ' + G.deliveries + ' 单 · 难度 ' + Math.floor(G.deliveries / 3), 16, 76);
+  // 右上：时限条
+  var o = G.order;
+  var tw = 220, x0 = W - 16 - tw;
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.fillRect(x0 - 2, 16, tw + 4, 16);
+  if(o){
+    var f = Math.max(0, o.timeLeft / o.limit);
+    ctx.fillStyle = f > 0.35 ? '#ffd76a' : '#ff5a4a';
+    ctx.fillRect(x0, 18, tw * f, 12);
+    ctx.strokeStyle = 'rgba(255,230,170,0.55)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x0 - 2, 16, tw + 4, 16);
+  }
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#ffe9b0';
+  ctx.font = 'bold 14px sans-serif';
+  ctx.fillText(o ? Math.ceil(o.timeLeft) + 's' : '', x0 - 8, 29);
+  // 黄蜂命中槽
+  for(var i = 0; i < 3; i++){
+    ctx.beginPath();
+    ctx.arc(x0 + 12 + i * 24, 52, 8, 0, 6.283);
+    if(i < G.hits){ ctx.fillStyle = '#ff5a4a'; ctx.fill(); }
+    ctx.strokeStyle = i < G.hits ? '#ff8a7a' : 'rgba(255,220,170,0.5)';
     ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(0,5);
-    ctx.bezierCurveTo(-8,-4,-3,-10,0,-4);
-    ctx.bezierCurveTo(3,-10,8,-4,0,5);
-    ctx.closePath();
-    ctx.fill();
     ctx.stroke();
-    ctx.restore();
   }
-
-  function drawHUD(){
-    ctx.fillStyle="rgba(17,24,15,0.68)";
-    ctx.fillRect(0,0,W,66);
-    ctx.strokeStyle="rgba(255,255,255,0.12)";
-    ctx.lineWidth=1;
-    ctx.beginPath();
-    ctx.moveTo(0,66.5);
-    ctx.lineTo(W,66.5);
-    ctx.stroke();
-
-    ctx.textAlign="left";
-    ctx.fillStyle="#f7f2df";
-    ctx.font="bold 18px system-ui,sans-serif";
-    ctx.fillText(`第 ${day}/${maxDay} 天`,18,27);
-    ctx.fillText(`得分 ${score}`,18,51);
-
-    // 体力
-    for(let i=0;i<maxHealth;i++){
-      drawHeart(150+i*24,44,i<health);
-    }
-
-    // 时间条
-    const barW = 220;
-    const barX = (W-barW)/2;
-    const ratio = clamp(dayTimer/dayDuration,0,1);
-    ctx.fillStyle="rgba(255,255,255,0.22)";
-    roundRectPath(barX,18,barW,13,7);
-    ctx.fill();
-    ctx.fillStyle = ratio<0.25 ? "#ff6b6b" : "#9be564";
-    roundRectPath(barX,18,Math.max(3,barW*ratio),13,7);
-    ctx.fill();
-
-    ctx.textAlign="center";
-    ctx.fillStyle="#f7f2df";
-    ctx.font="bold 16px system-ui,sans-serif";
-    ctx.fillText(`剩余 ${Math.ceil(dayTimer)}s`,W/2,52);
-
-    ctx.textAlign="right";
-    ctx.fillStyle="#f7f2df";
-    ctx.font="bold 18px system-ui,sans-serif";
-    ctx.fillText(`配送 ${delivered}/${dayTarget}`,W-18,27);
-    ctx.font="15px system-ui,sans-serif";
-    ctx.fillStyle="rgba(247,242,223,0.8)";
-    ctx.fillText(`最高 ${highScore}`,W-18,51);
-
-    // 底部操作提示
-    ctx.textAlign="left";
-    ctx.font="14px system-ui,sans-serif";
-    ctx.fillStyle="rgba(20,26,18,0.55)";
-    roundRectPath(12,H-34,268,24,10);
-    ctx.fill();
-    ctx.fillStyle="rgba(247,242,223,0.86)";
-    ctx.fillText(`M 音效:${muted?"关":"开"}   P 暂停   R 重开`,22,H-16);
+  ctx.fillStyle = '#e8cf9a';
+  ctx.font = '12px sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText('黄蜂袭击', x0 + 84, 56);
+  // 顶中：季节与进度
+  var sc = SEASONS[G.seasonIdx];
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgb(' + sc.r + ',' + sc.g + ',' + sc.b + ')';
+  ctx.font = 'bold 22px sans-serif';
+  ctx.fillText(sc.name, W / 2, 34);
+  var sw = 120, sx = W / 2 - sw / 2;
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.fillRect(sx, 44, sw, 8);
+  ctx.fillStyle = 'rgb(' + sc.r + ',' + sc.g + ',' + sc.b + ')';
+  ctx.fillRect(sx, 44, sw * (1 - G.seasonTimer / SEASON_LEN), 8);
+  ctx.fillStyle = '#cbb891';
+  ctx.font = '12px sans-serif';
+  ctx.fillText('下一季 ' + Math.ceil(G.seasonTimer) + 's', W / 2, 68);
+  // 底部订单与操作提示
+  if(o){
+    var goalText = o.phase === 'pickup' ? '返回蜂巢中心拾取包裹'
+                 : o.phase === 'leg0' ? '前往中转巢室'
+                 : '送达目标巢室' + (o.twoLeg ? '（双段订单）' : '');
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffe9b0';
+    ctx.font = 'bold 15px sans-serif';
+    ctx.fillText('订单 #' + o.num + '：' + goalText + (G.carrying ? ' ［手持包裹］' : ''), W / 2, H - 40);
   }
-
-  function drawOverlayBase(alpha=0.68){
-    ctx.fillStyle=`rgba(10,15,8,${alpha})`;
-    ctx.fillRect(0,0,W,H);
+  ctx.fillStyle = 'rgba(220,200,160,0.55)';
+  ctx.font = '12px sans-serif';
+  ctx.fillText('WASD/方向键 六向移动（Q/E=左下/右下）· 空格/点击 路径提示 · P 暂停 · M 静音 · R 重开', W / 2, H - 16);
+  // 浮动消息
+  for(var m = 0; m < G.messages.length; m++){
+    var ms = G.messages[m];
+    ctx.globalAlpha = Math.max(0, Math.min(1, ms.life / 1.2));
+    ctx.textAlign = 'center';
+    ctx.fillStyle = ms.color;
+    ctx.font = 'bold 16px sans-serif';
+    ctx.fillText(ms.text, W / 2, H * 0.30 - ms.y);
   }
-
-  function drawTitle(){
-    drawOverlayBase(0.72);
-
-    ctx.textAlign="center";
-    ctx.fillStyle="#ffd166";
-    ctx.font="bold 58px system-ui,sans-serif";
-    ctx.fillText("HIVE EXPRESS",W/2,168);
-
-    ctx.fillStyle="rgba(255,255,255,0.9)";
-    ctx.font="bold 22px system-ui,sans-serif";
-    ctx.fillText("蜂巢快递 · 把花蜜准时送回家",W/2,212);
-
-    ctx.font="18px system-ui,sans-serif";
-    ctx.fillStyle="rgba(247,242,223,0.88)";
-    const lines = [
-      "WASD / 方向键移动快递蜂",
-      "空手时：飞近花朵采集花蜜",
-      "载货后：返回中央蜂巢送达",
-      "躲开胡蜂；第 3 天起会出现风带",
-      "连续送达可恢复体力，坚持 7 天！"
-    ];
-    lines.forEach((s,i)=>{
-      ctx.fillText(s,W/2,268+i*30);
-    });
-
-    ctx.fillStyle="#9be564";
-    ctx.font="bold 24px system-ui,sans-serif";
-    ctx.fillText("按 Enter 或点击画面开始",W/2,H-88);
-
-    if(highScore>0){
-      ctx.fillStyle="rgba(247,242,223,0.75)";
-      ctx.font="17px system-ui,sans-serif";
-      ctx.fillText(`历史最高分：${highScore}`,W/2,H-48);
-    }
+  ctx.globalAlpha = 1;
+}
+function drawPause(){
+  ctx.fillStyle = 'rgba(10,6,2,0.6)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffe9b0';
+  ctx.font = 'bold 44px sans-serif';
+  ctx.fillText('已暂停', W / 2, H * 0.45);
+  ctx.font = '16px sans-serif';
+  ctx.fillStyle = '#cbb891';
+  ctx.fillText('按 P 或 Esc 继续 · M 静音 · R 重开', W / 2, H * 0.45 + 40);
+}
+function drawTitle(){
+  ctx.fillStyle = 'rgba(18,11,4,0.74)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffd76a';
+  ctx.font = 'bold ' + Math.max(40, Math.min(64, W / 10)) + 'px sans-serif';
+  ctx.fillText('蜂巢快递', W / 2, H * 0.22);
+  ctx.font = '16px sans-serif';
+  ctx.fillStyle = '#e8cf9a';
+  ctx.fillText('—— 六边巢室间的花粉限时递送 ——', W / 2, H * 0.22 + 36);
+  ctx.font = '14px sans-serif';
+  ctx.fillStyle = '#d8c398';
+  var ly = H * 0.36, lh = 26;
+  ctx.fillText('方向键 / WASD 六向移动（Q/E = 左下 / 右下），把花粉包裹送达目标巢室', W / 2, ly);
+  ctx.fillText('顺路拾取花蜜补充时限 · 空格或点击查看虚线路径提示', W / 2, ly + lh);
+  ctx.fillText('季节每 20 秒更替，闭合巢室会封路并把蜂弹出；花路只在绽放季通行', W / 2, ly + lh * 2);
+  ctx.fillText('第 9 单起出现双段订单与巡逻黄蜂，被蜇 3 次或时限归零即失败', W / 2, ly + lh * 3);
+  var rec = getRecords();
+  ctx.font = 'bold 16px sans-serif';
+  ctx.fillStyle = '#ffe9b0';
+  ctx.fillText('最高分 ' + rec.best + ' · 最长连击 ' + rec.combo + ' 连 · 最多送达 ' + rec.deli + ' 单', W / 2, H * 0.66);
+  var blink = Math.sin(G.titleT * 4) > -0.3;
+  if(blink){
+    ctx.font = 'bold 22px sans-serif';
+    ctx.fillStyle = '#ffd76a';
+    ctx.fillText('按 Enter 或点击开始', W / 2, H * 0.75);
   }
-
-  function drawPause(){
-    drawOverlayBase(0.55);
-    ctx.textAlign="center";
-    ctx.fillStyle="#ffe08a";
-    ctx.font="bold 46px system-ui,sans-serif";
-    ctx.fillText("已暂停",W/2,H/2-20);
-    ctx.fillStyle="rgba(247,242,223,0.9)";
-    ctx.font="20px system-ui,sans-serif";
-    ctx.fillText("按 P 或 Enter 继续，按 R 重新开始",W/2,H/2+28);
+}
+function drawGameOver(){
+  ctx.fillStyle = 'rgba(18,8,4,0.78)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ff8a6a';
+  ctx.font = 'bold 40px sans-serif';
+  ctx.fillText('本局结束', W / 2, H * 0.20);
+  ctx.font = '16px sans-serif';
+  ctx.fillStyle = '#e8cf9a';
+  ctx.fillText(G.overReason === 'wasp' ? '被黄蜂蜇中 3 次' : '递送时限耗尽', W / 2, H * 0.20 + 36);
+  ctx.fillStyle = '#ffd76a';
+  ctx.font = 'bold 52px sans-serif';
+  ctx.fillText(String(G.score), W / 2, H * 0.34);
+  ctx.font = '15px sans-serif';
+  ctx.fillStyle = '#e8cf9a';
+  ctx.fillText('送达 ' + G.deliveries + ' 单 · 最长连击 ' + G.maxCombo + ' 连', W / 2, H * 0.34 + 36);
+  var rec = getRecords();
+  var ry = H * 0.50, rh = 32;
+  ctx.font = 'bold 16px sans-serif';
+  ctx.fillStyle = '#ffe9b0';
+  ctx.fillText('最高分 ' + rec.best + (G.newBest.score ? '  ★ NEW RECORD!' : ''), W / 2, ry);
+  ctx.fillText('最长连击 ' + rec.combo + ' 连' + (G.newBest.combo ? '  ★ NEW RECORD!' : ''), W / 2, ry + rh);
+  ctx.fillText('最多送达 ' + rec.deli + ' 单' + (G.newBest.deli ? '  ★ NEW RECORD!' : ''), W / 2, ry + rh * 2);
+  if(Math.sin(G.titleT * 4) > -0.3){
+    ctx.fillStyle = '#ffd76a';
+    ctx.font = 'bold 22px sans-serif';
+    ctx.fillText('按 R 或点击重新开始', W / 2, H * 0.76);
   }
-
-  function drawDayComplete(){
-    drawOverlayBase(0.62);
-    ctx.textAlign="center";
-    ctx.fillStyle="#9be564";
-    ctx.font="bold 46px system-ui,sans-serif";
-    ctx.fillText(`第 ${day} 天完成！`,W/2,H/2-46);
-
-    ctx.fillStyle="rgba(247,242,223,0.92)";
-    ctx.font="20px system-ui,sans-serif";
-    ctx.fillText(`今日配送 ${delivered}/${dayTarget} · 当前得分 ${score}`,W/2,H/2+4);
-
-    if(day+1===3){
-      ctx.fillStyle="#8ecae6";
-      ctx.font="bold 21px system-ui,sans-serif";
-      ctx.fillText("新机制解锁：风带会推动快递蜂",W/2,H/2+44);
-    }
-
-    ctx.fillStyle="#ffd166";
-    ctx.font="bold 24px system-ui,sans-serif";
-    ctx.fillText("按 Enter 进入下一天",W/2,H/2+96);
+}
+function draw(){
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  // 蜂蜜琥珀背景
+  var bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#2a1c08');
+  bg.addColorStop(0.55, '#4a3210');
+  bg.addColorStop(1, '#241705');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+  var L = layout();
+  var sc = SEASONS[G.seasonIdx];
+  // 季节色温氛围
+  ctx.fillStyle = 'rgba(' + sc.r + ',' + sc.g + ',' + sc.b + ',0.06)';
+  ctx.fillRect(0, 0, W, H);
+  var shx = 0, shy = 0;
+  if(G.shakeT > 0){ shx = (Math.random() - 0.5) * 10; shy = (Math.random() - 0.5) * 10; }
+  ctx.save();
+  ctx.translate(L.cx + shx, L.cy + shy);
+  ctx.scale(L.S, L.S);
+  drawCells();
+  drawHint();
+  drawMarkers();
+  drawParticlesWorld();
+  drawSprites();
+  ctx.restore();
+  // 屏幕闪光（季节/扣时）
+  if(G.flashT > 0){
+    ctx.fillStyle = 'rgba(' + G.flashColor + ',' + (G.flashT * 0.25) + ')';
+    ctx.fillRect(0, 0, W, H);
   }
+  if(G.state === 'playing') drawHUD();
+  if(G.paused && G.state === 'playing') drawPause();
+  if(G.state === 'title') drawTitle();
+  if(G.state === 'gameover') drawGameOver();
+}
 
-  function drawGameOver(){
-    drawOverlayBase(0.72);
-    ctx.textAlign="center";
-    ctx.fillStyle="#ff6b6b";
-    ctx.font="bold 52px system-ui,sans-serif";
-    ctx.fillText("配送失败",W/2,H/2-58);
+/* ---------------- 输入 ---------------- */
+window.addEventListener('keydown', function(e){
+  ensureAudio();
+  var code = e.code;
+  if(CODE_DIR[code]){ heldKeys[code] = true; e.preventDefault(); }
+  if(code === 'Space'){ e.preventDefault(); if(G.state === 'playing' && !G.paused) showHint(); }
+  if(code === 'Enter'){ if(G.state === 'title' || G.state === 'gameover') startGame(); }
+  if(code === 'KeyP' || code === 'Escape'){ if(G.state === 'playing') G.paused = !G.paused; }
+  if(code === 'KeyM'){ toggleMute(); }
+  if(code === 'KeyR'){ if(G.state !== 'title') startGame(); }
+});
+window.addEventListener('keyup', function(e){ heldKeys[e.code] = false; });
+cv.addEventListener('click', function(){
+  ensureAudio();
+  if(G.state === 'title' || G.state === 'gameover'){ startGame(); return; }
+  if(G.paused){ G.paused = false; return; }
+  if(G.state === 'playing') showHint();
+});
 
-    ctx.fillStyle="rgba(247,242,223,0.92)";
-    ctx.font="21px system-ui,sans-serif";
-    ctx.fillText(gameOverReason || "任务中断",W/2,H/2-12);
-    ctx.fillText(`坚持到第 ${day} 天 · 得分 ${score}`,W/2,H/2+26);
-    ctx.fillText(`最高分 ${highScore}`,W/2,H/2+58);
-
-    ctx.fillStyle="#ffd166";
-    ctx.font="bold 24px system-ui,sans-serif";
-    ctx.fillText("按 Enter 或 R 重新开始",W/2,H/2+108);
-  }
-
-  function drawWin(){
-    drawOverlayBase(0.72);
-    ctx.textAlign="center";
-    ctx.fillStyle="#ffd166";
-    ctx.font="bold 54px system-ui,sans-serif";
-    ctx.fillText("任务完成！",W/2,H/2-56);
-
-    ctx.fillStyle="rgba(247,242,223,0.92)";
-    ctx.font="21px system-ui,sans-serif";
-    ctx.fillText("蜂巢快递 7 天全部送达！",W/2,H/2-10);
-    ctx.fillText(`最终得分 ${score}`,W/2,H/2+28);
-    ctx.fillText(`最高分 ${highScore}`,W/2,H/2+60);
-
-    ctx.fillStyle="#9be564";
-    ctx.font="bold 24px system-ui,sans-serif";
-    ctx.fillText("按 Enter 或 R 再跑一轮",W/2,H/2+110);
-  }
-
-  function render(){
-    drawBackdrop();
-
-    ctx.save();
-    let ox=0, oy=0;
-    if(shakeT>0){
-      const amp = shakeMag*clamp(shakeT/0.4,0,1);
-      ox = rand(-amp,amp);
-      oy = rand(-amp,amp);
-    }
-    ctx.translate(ox,oy);
-
-    drawHazards();
-    drawHive();
-
-    for(const f of flowers) drawFlower(f);
-    for(const w of wasps) drawWasp(w);
-    drawPlayer();
-    drawParticles();
-    drawFloaters();
-
-    ctx.restore();
-
-    drawGuide();
-    drawHUD();
-
-    if(state==="title") drawTitle();
-    else if(state==="paused") drawPause();
-    else if(state==="daycomplete") drawDayComplete();
-    else if(state==="gameover") drawGameOver();
-    else if(state==="win") drawWin();
-  }
-
-  /* ---------- 主循环 ---------- */
-  function frame(now){
-    const rawDt = (now-last)/1000;
-    last = now;
-    const dt = Math.min(0.033, Math.max(0, rawDt || 0));
-    update(dt);
-    render();
-    requestAnimationFrame(frame);
-  }
-
-  last = performance.now();
+/* ---------------- 启动 ---------------- */
+initMap();
+springMap();
+var lastT = performance.now();
+function frame(now){
+  var dt = Math.min(0.05, (now - lastT) / 1000);
+  lastT = now;
+  update(dt);
+  draw();
   requestAnimationFrame(frame);
-})();
+}
+requestAnimationFrame(frame);
 </script>
 </body>
 </html>
+

@@ -4,7 +4,7 @@ ClawHunt 订单 25797/25798「高质量游戏语料回收」交付仓库：AI �
 
 ## 批次
 
-### Batch v2（2026-12-30，workbuddy-ai/glm-5.3-flash）
+### Batch v3（2026-12-31，workbuddy-ai/glm-5.3-flash，全量原始收发记录 + 明文 CoT）
 
 | 游戏 | 目录 | 类型 | 特点 |
 |---|---|---|---|

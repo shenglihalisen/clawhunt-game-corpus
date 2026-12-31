@@ -1,1056 +1,950 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>墨蛾引灯 · Ink Moth Lantern</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>墨蛾引灯</title>
 <style>
-  html,body{margin:0;padding:0;height:100%;background:#07080d;overflow:hidden;}
-  canvas{display:block;width:100vw;height:100vh;cursor:crosshair;}
+  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#0a0a0e}
+  canvas{display:block;width:100vw;height:100vh;cursor:crosshair}
 </style>
 </head>
 <body>
 <canvas id="cv"></canvas>
 <script>
 "use strict";
-/* =====================================================================
-   墨蛾引灯（Ink Moth Lantern）
-   昏暗书院 · 提灯夜行。全部素材程序化生成：Canvas 绘制 + WebAudio 合成。
-   设计要点（对应 PRD 的可玩化落地）：
-   - 断梁缺口：开灯照亮(亮度>35% 且进入视野约0.2秒)后会被角色"看在眼里"，
-     走到边缘会自动跃步跨过；黑暗中看不清则直接坠落。
-   - 焦洞：高亮度持续烧灼脚下书页，燃尽即塌，站立其上直接坠落——别停留。
-   - 墨蛾：被灯光吸引，撞灯即"扑灯"（短暂失明+减速）；屏息可驱散。
-   ===================================================================== */
+/* ============================================================
+   《墨蛾引灯》 —— 单文件水墨跑酷
+   全部图形 Canvas 程序化绘制，音效 WebAudio 合成，无外部依赖
+   ============================================================ */
 
-/* ---------------- 基础与画布 ---------------- */
-const cv = document.getElementById('cv');
-const ctx = cv.getContext('2d');
-let W = 0, H = 0, DPR = 1, beamTop = 0;
-const dcv = document.createElement('canvas');   // 暗幕离屏层
-const dctx = dcv.getContext('2d');
-let grainPat = null;                            // 颗粒噪点纹理
+/* ---------- 基础工具 ---------- */
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+const dcv=document.createElement('canvas'), dctx=dcv.getContext('2d'); // 暗罩离屏层
+let W=0,H=0,DPR=1,beamY=0,paperPat=null;
+const rand=(a,b)=>a+Math.random()*(b-a);
+const clamp=(v,a,b)=>v<a?a:v>b?b:v;
+const lerp=(a,b,k)=>a+(b-a)*k;
+function hash(n){const s=Math.sin(n*127.1)*43758.5453;return s-Math.floor(s);}
+const PX=40;                       // 1 米 = 40 世界像素
+const STAGE_NAMES=['第一程 · 初入书院','第二程 · 藏书阁','第三程 · 墨池暗廊','第四程 · 夜行'];
+const CHIME_M=[300,800,1500];      // 晨钟触发里程
+const SERIF='"Songti SC","STSong","STZhongsong","SimSun",serif';
 
-function buildGrain(){
-  const g = document.createElement('canvas'); g.width = 160; g.height = 160;
-  const gc = g.getContext('2d');
-  const img = gc.createImageData(160,160);
-  for(let i=0;i<img.data.length;i+=4){
-    const v = 90 + Math.random()*140;
-    img.data[i]=img.data[i+1]=img.data[i+2]=v; img.data[i+3]=255;
+/* ---------- 纸纹（宣纸质感，预渲染平铺） ---------- */
+function makePaper(){
+  const c=document.createElement('canvas');c.width=c.height=256;
+  const g=c.getContext('2d');
+  g.fillStyle='#ddd2b8';g.fillRect(0,0,256,256);
+  for(let i=0;i<800;i++){ // 暗色麻点
+    g.fillStyle=`rgba(90,78,55,${rand(.02,.07)})`;
+    g.fillRect(rand(0,256),rand(0,256),rand(1,2.4),rand(1,2.4));
   }
-  gc.putImageData(img,0,0);
-  grainPat = ctx.createPattern(g,'repeat');
-}
-function layout(){
-  beamTop = Math.round(H*0.72);
-  dcv.width = W; dcv.height = H;
+  for(let i=0;i<60;i++){ // 长纤维
+    g.strokeStyle=`rgba(${Math.random()<.5?'110,96,66':'235,228,205'},${rand(.05,.14)})`;
+    g.lineWidth=rand(.5,1.2);g.beginPath();
+    const x=rand(0,256),y=rand(0,256),a=rand(0,Math.PI),l=rand(12,60);
+    g.moveTo(x,y);g.lineTo(x+Math.cos(a)*l,y+Math.sin(a)*l);g.stroke();
+  }
+  paperPat=ctx.createPattern(c,'repeat');
 }
 function resize(){
-  DPR = Math.min(window.devicePixelRatio||1, 2);
-  W = window.innerWidth; H = window.innerHeight;
-  cv.width = Math.round(W*DPR); cv.height = Math.round(H*DPR);
-  ctx.setTransform(DPR,0,0,DPR,0,0);
-  buildGrain(); layout();
+  DPR=Math.min(window.devicePixelRatio||1,2);
+  W=innerWidth;H=innerHeight;
+  cv.width=W*DPR;cv.height=H*DPR;dcv.width=W*DPR;dcv.height=H*DPR;
+  ctx.setTransform(DPR,0,0,DPR,0,0);dctx.setTransform(DPR,0,0,DPR,0,0);
+  beamY=H*0.78;makePaper();
 }
-window.addEventListener('resize', resize);
+addEventListener('resize',resize);resize();
 
-/* ---------------- 小工具 ---------------- */
-const clamp=(v,a,b)=>v<a?a:(v>b?b:v);
-const lerp=(a,b,k)=>a+(b-a)*k;
-function hash(n){ const s=Math.sin(n*127.1+311.7)*43758.5453; return s-Math.floor(s); }
-function rr(c,x,y,w,h,r){ // 圆角矩形路径
-  c.beginPath();
-  c.moveTo(x+r,y); c.arcTo(x+w,y,x+w,y+h,r); c.arcTo(x+w,y+h,x,y+h,r);
-  c.arcTo(x,y+h,x,y,r); c.arcTo(x,y,x+w,y,r); c.closePath();
-}
-function font(s,w){ return (w||400)+' '+s+'px Georgia,"Songti SC","STSong","SimSun",serif'; }
-
-/* ---------------- 常量 ---------------- */
-const TW = 46;                                  // 书页瓦片宽
-const SPEEDS = [120,150,180,200,220,240,260,280,300]; // 每30s一档
-const STAGE_N = 8;                              // 共8段，约4分钟
-const ENDX = 30*(SPEEDS[0]+SPEEDS[1]+SPEEDS[2]+SPEEDS[3]+SPEEDS[4]+SPEEDS[5]+SPEEDS[6]+SPEEDS[7]); // 49500
-const STAGE_MSG = {
-  1:'第一段 · 提灯前行 FIRST STEPS',
-  2:'第二段 · 断梁缺口 BROKEN BEAMS',
-  3:'第三段 · 蛾群与残卷 MOTHS & SCROLLS',
-  4:'第四段 · 翻书风 TURNING WIND',
-  5:'第五段 · 加速 SWIFT NIGHT',
-  6:'第六段 · 连环缺口 CHAINED GAPS',
-  7:'第七段 · 蛾潮 MOTH TIDE',
-  8:'最终段 · 藏书灯在望 THE END GLOWS'
-};
-const FALL_CAUSE = {
-  hole:'踩穿焦洞 FELL THROUGH A BURNED PAGE',
-  gap:'坠入断梁缺口 FELL INTO A BROKEN BEAM'
-};
-
-/* ---------------- WebAudio 音效（全部合成） ---------------- */
-const sfx = {
-  ctx:null, muted:false, master:null, noiseBuf:null,
-  nFlame:null, nMoth:null, nWind:null, oHum:null, gHum:null, arpT:0, readyFlag:false,
-  init(){
-    if(this.ctx) return;
-    try{ this.ctx = new (window.AudioContext||window.webkitAudioContext)(); }
-    catch(e){ return; }
-    const c = this.ctx;
-    this.master = c.createGain(); this.master.gain.value = this.muted?0:0.9;
-    this.master.connect(c.destination);
-    // 公共噪声缓冲
-    const len = c.sampleRate*2, buf = c.createBuffer(1,len,c.sampleRate), d = buf.getChannelData(0);
-    for(let i=0;i<len;i++) d[i]=Math.random()*2-1;
-    this.noiseBuf = buf;
-    const mk = (type,freq,q)=>{ // 循环噪声层
-      const src=c.createBufferSource(); src.buffer=buf; src.loop=true;
-      const f=c.createBiquadFilter(); f.type=type; f.frequency.value=freq; f.Q.value=q||1;
-      const g=c.createGain(); g.gain.value=0;
-      src.connect(f); f.connect(g); g.connect(this.master); src.start();
-      return g;
-    };
-    this.nFlame = mk('lowpass',260,0.8);   // 灯焰低频噪声
-    this.nMoth  = mk('bandpass',1500,2.5); // 蛾群振翅
-    this.nWind  = mk('bandpass',700,1.2);  // 翻书风
-    const o=c.createOscillator(); o.type='triangle'; o.frequency.value=90; // 调光哼鸣
-    const g=c.createGain(); g.gain.value=0; o.connect(g); g.connect(this.master); o.start();
-    this.oHum=o; this.gHum=g;
+/* ---------- WebAudio 程序化音效 ---------- */
+const AU={
+  ok:false,muted:false,c:null,master:null,fF:null,fG:null,mG:null,nbuf:null,
+  init(){ // 首次用户手势时创建
+    if(this.ok)return;
+    const C=window.AudioContext||window.webkitAudioContext;if(!C)return;
+    this.c=new C();
+    this.master=this.c.createGain();this.master.gain.value=.85;this.master.connect(this.c.destination);
+    const len=this.c.sampleRate*2,buf=this.c.createBuffer(1,len,this.c.sampleRate),d=buf.getChannelData(0);
+    for(let i=0;i<len;i++)d[i]=Math.random()*2-1;
+    this.nbuf=buf;
+    // 灯焰底噪：循环噪声 + 低通，频率随亮度联动
+    const src=this.c.createBufferSource();src.buffer=buf;src.loop=true;
+    this.fF=this.c.createBiquadFilter();this.fF.type='lowpass';this.fF.frequency.value=400;
+    this.fG=this.c.createGain();this.fG.gain.value=0;
+    src.connect(this.fF);this.fF.connect(this.fG);this.fG.connect(this.master);src.start();
+    // 蛾群嗡鸣：低频锯齿振荡簇，音量随蛾数联动
+    this.mG=this.c.createGain();this.mG.gain.value=0;this.mG.connect(this.master);
+    [52,71,93].forEach(f=>{
+      const o=this.c.createOscillator();o.type='sawtooth';o.frequency.value=f;
+      const l=this.c.createOscillator();l.frequency.value=2.1+Math.random()*1.5;
+      const lg=this.c.createGain();lg.gain.value=4;l.connect(lg);lg.connect(o.frequency);l.start();
+      const fl=this.c.createBiquadFilter();fl.type='lowpass';fl.frequency.value=420;
+      o.connect(fl);fl.connect(this.mG);o.start();
+    });
+    this.ok=true;
   },
-  resume(){ if(this.ctx && this.ctx.state==='suspended') this.ctx.resume(); },
-  setMute(m){ this.muted=m; if(this.master) this.master.gain.setTargetAtTime(m?0:0.9,this.ctx.currentTime,0.05); },
-  // 持续层随游戏状态更新
-  update(dt,env){
-    if(!this.ctx) return;
-    const t=this.ctx.currentTime, set=(g,v)=>g.gain.setTargetAtTime(v,t,0.08);
-    set(this.nFlame, env.playing ? 0.02+env.eff*0.10 : 0.015);
-    set(this.nMoth,  Math.min(0.12, env.mothNear*0.016));
-    set(this.nWind,  env.gust*0.14);
-    this.oHum.frequency.setTargetAtTime(70+env.eff*150, t, 0.06); // 音调随亮度变化
-    set(this.gHum, env.playing ? 0.012+env.eff*0.03 : 0);
-    // 五声音阶氛围琶音，随速度变奏
-    if(env.playing){
-      this.arpT -= dt;
-      if(this.arpT<=0){
-        this.arpT = clamp(2.4 - env.spd/300*1.3, 0.85, 2.4);
-        const notes=[130.81,146.83,164.81,196.0,220.0];
-        this.tone(notes[(Math.random()*notes.length)|0],1.6,'triangle',0.035,0,0.3);
-      }
-    }
+  resume(){if(this.ok&&this.c.state==='suspended')this.c.resume();},
+  setMute(m){this.muted=m;if(this.ok)this.master.gain.value=m?0:.85;},
+  setFlame(l){ // 灯焰滤波频率与音量随亮度
+    if(!this.ok)return;const t=this.c.currentTime;
+    this.fF.frequency.setTargetAtTime(200+l*1050,t,.08);
+    this.fG.gain.setTargetAtTime(.028+l*.075,t,.1);
   },
-  tone(freq,dur,type,vol,slideTo,attack){
-    if(!this.ctx) return;
-    const c=this.ctx, t=c.currentTime;
-    const o=c.createOscillator(), g=c.createGain();
-    o.type=type||'sine'; o.frequency.setValueAtTime(freq,t);
-    if(slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(20,slideTo),t+dur);
-    const a=attack||0.005;
-    g.gain.setValueAtTime(0.0001,t);
-    g.gain.linearRampToValueAtTime(vol,t+a);
-    g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
-    o.connect(g); g.connect(this.master);
-    o.start(t); o.stop(t+dur+0.05);
+  setMoth(n){if(this.ok)this.mG.gain.setTargetAtTime(Math.min(.12,n*.012),this.c.currentTime,.2);},
+  tone(f0,f1,dur,vol,type){ // 通用振荡器音
+    if(!this.ok)return;const t=this.c.currentTime;
+    const o=this.c.createOscillator();o.type=type||'sine';
+    o.frequency.setValueAtTime(f0,t);
+    if(f1!==f0)o.frequency.exponentialRampToValueAtTime(Math.max(f1,1),t+dur);
+    const g=this.c.createGain();g.gain.setValueAtTime(vol,t);
+    g.gain.exponentialRampToValueAtTime(.001,t+dur);
+    o.connect(g);g.connect(this.master);o.start(t);o.stop(t+dur);
   },
-  burst(freq,dur,vol,q){ // 噪声爆点
-    if(!this.ctx) return;
-    const c=this.ctx,t=c.currentTime;
-    const s=c.createBufferSource(); s.buffer=this.noiseBuf;
-    const f=c.createBiquadFilter(); f.type='lowpass'; f.frequency.setValueAtTime(freq,t);
-    f.frequency.exponentialRampToValueAtTime(120,t+dur); f.Q.value=q||1;
-    const g=c.createGain();
-    g.gain.setValueAtTime(vol,t); g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
-    s.connect(f); f.connect(g); g.connect(this.master);
-    s.start(t); s.stop(t+dur+0.05);
+  noise(dur,freq,type,vol){ // 通用噪声脉冲
+    if(!this.ok)return;const t=this.c.currentTime;
+    const s=this.c.createBufferSource();s.buffer=this.nbuf;
+    const f=this.c.createBiquadFilter();f.type=type;f.frequency.value=freq;
+    const g=this.c.createGain();g.gain.setValueAtTime(vol,t);
+    g.gain.exponentialRampToValueAtTime(.001,t+dur);
+    s.connect(f);f.connect(g);g.connect(this.master);s.start(t);s.stop(t+dur);
   },
-  collect(){ // 残卷：五声木琴
-    const notes=[523.25,587.33,659.25,783.99,880.0];
-    const f=notes[(Math.random()*notes.length)|0];
-    this.tone(f,0.35,'sine',0.14); this.tone(f*2,0.18,'sine',0.05);
-  },
-  gold(){ // 金蛾：上行三连音
-    this.tone(523.25,0.16,'sine',0.12);
-    setTimeout(()=>this.tone(659.25,0.16,'sine',0.12),90);
-    setTimeout(()=>{this.tone(783.99,0.3,'sine',0.13); this.tone(1567.98,0.3,'sine',0.04);},180);
-  },
-  splash(){ // 扑灯：墨溅 + 下坠音
-    this.burst(900,0.3,0.22,2);
-    this.tone(320,0.5,'sawtooth',0.08,60);
-  },
-  fall(){ // 坠落：低沉余响
-    this.tone(130,1.3,'sine',0.22,36);
-    this.burst(300,1.4,0.14,1);
-  },
-  win(){ // 通关旋律
-    const seq=[523.25,659.25,783.99,880.0,1046.5,783.99,1046.5];
-    seq.forEach((f,i)=>setTimeout(()=>{this.tone(f,0.5,'sine',0.13); this.tone(f*2,0.3,'sine',0.03);},i*170));
-  },
-  breath(){ this.burst(500,0.5,0.10,3); },
-  readyPing(){ this.tone(880,0.25,'sine',0.06); },
-  step(){ this.burst(2000,0.04,0.02,1); }
+  foot(soft){this.noise(.05,650+Math.random()*350,'bandpass',soft?.05:.11);},
+  jump(){this.tone(280,540,.14,.14);},
+  duck(){this.tone(300,170,.13,.1);},
+  burnMoth(){this.noise(.16,3200,'highpass',.13);},
+  pulse(){this.tone(660,660,1,.22);this.tone(1320,1310,.5,.1);this.noise(.05,3000,'highpass',.1);},
+  bellTone(f){this.tone(f,f,2.2,.16);this.tone(f*2.7,f*2.66,1.1,.05);},
+  chime(){[523,587,659,784].forEach((f,i)=>setTimeout(()=>this.bellTone(f),i*95));},
+  hit(){this.tone(170,55,.45,.3);this.noise(.2,300,'lowpass',.3);},
+  fire(){this.noise(1.4,900,'lowpass',.28);this.tone(120,60,1.3,.2,'sawtooth');},
+  over(){this.tone(220,90,1.6,.2,'triangle');},
+  savePage(){this.tone(880,880,.3,.08);},
 };
 
-/* ---------------- 游戏状态 ---------------- */
-let G = null;
-const keys = {};
-
-function resetGame(){
-  G = {
-    mode:'title', paused:false, time:0, t:0,
-    anchor:120, offset:0, px:120, py:0, vy:0,
-    falling:false, fallCause:'', hop:null,
-    lampT:0.55, lampV:0.55, blindT:0, slowT:0, hitCd:0,
-    breathT:0, breathCd:0, breathWasCd:false,
-    eff:0.55, avgB:0.5, darkT:0, rawScore:0, inkFlash:0,
-    moths:[], scrolls:[], gaps:[], tiles:new Map(), parts:[],
-    gold:null, goldT:8, mothAcc:0, emberAcc:0,
-    windT:9, gustT:0, windDir:1, windStr:0,
-    genX:-300, cam:0, stepPh:0, stepAcc:0, lastStage:0,
-    banner:null, endT:0, endStats:null
-  };
-  G.py = beamTop;
-  ensureWorld(2400);
-}
-function stageIdx(){ return Math.min(STAGE_N-1, Math.floor(G.t/30)); }
-function baseSpeed(){ return SPEEDS[stageIdx()]; }
-
-/* ---------------- 世界生成（惰性，按需生成前方） ---------------- */
-function gapCovers(x0,x1){
-  for(const g of G.gaps){ if(g.x0<x1 && g.x1>x0) return true; }
-  return false;
-}
-function getTile(i){
-  let t = G.tiles.get(i);
-  if(!t){ t={burn:0, h:5+hash(i*3.7)*3}; G.tiles.set(i,t); }
-  return t;
-}
-function ensureWorld(upTo){
-  while(G.genX < upTo) genSection();
-}
-function genSection(){
-  const x0 = G.genX;
-  const nearEnd = x0 > ENDX-900;
-  const stage = stageIdx();
-  const segLen = nearEnd ? 1400 : 420 + hash(x0*0.13)*430;
-  // 残卷（第三段起出现）
-  if(G.t>=58 && !nearEnd && hash(x0*0.71)<0.62){
-    G.scrolls.push({x:x0+segLen*(0.3+hash(x0*0.37)*0.4), taken:false});
-  }
-  // 缺口（第二段起；第四段后概率出现连环缺口）
-  if(!nearEnd && G.t>=28){
-    const gw = 70 + hash(x0*0.29)*45;
-    G.gaps.push({x0:x0+segLen, x1:x0+segLen+gw, rt:0, revealed:false, hopped:false});
-    let endX = x0+segLen+gw;
-    if(stage>=5 && hash(x0*0.53)<0.35){
-      const gap2 = 75 + hash(x0*0.59)*40;
-      G.gaps.push({x0:endX+130, x1:endX+130+gap2, rt:0, revealed:false, hopped:false});
-      endX = endX+130+gap2;
-    }
-    G.genX = endX;
-  } else {
-    G.genX = x0+segLen;
-  }
+/* ---------- 输入层（键盘 + 鼠标统一） ---------- */
+const IN={kDim:false,kBright:false,mDim:false,mBright:false,jump:false,duck:false,left:false,right:false};
+Object.defineProperties(IN,{
+  dim:{get(){return this.kDim||this.mDim;}},
+  bright:{get(){return this.kBright||this.mBright;}}
+});
+function pressAny(){ // 首次手势：初始化音频
+  AU.init();AU.resume();
 }
 
-/* ---------------- 事件 ---------------- */
-function showBanner(txt){ G.banner = {txt, t:2.6, dur:2.6}; }
-function doFall(cause){
-  if(G.falling) return;
-  G.falling = true; G.fallCause = cause; G.vy = 120;
-  sfx.fall();
-  for(let i=0;i<10;i++) spawnPart(G.px, beamTop,'ash',(Math.random()-0.5)*120,-Math.random()*100);
-}
-function startHop(g, px){
-  G.hop = {t:0, dur:0.42+ (g.x1-g.x0)/420, x0:px, x1:g.x1+22, g};
-  sfx.step();
-}
-function extinguish(m){
-  if(G.blindT>0 || G.hitCd>0) return;
-  G.blindT = 1.8; G.slowT = 2.6; G.hitCd = 1.0; G.lampV = 0; G.inkFlash = 1;
-  for(let i=0;i<14;i++) spawnPart(G.px+15, G.py-26,'ink',(Math.random()-0.5)*160,(Math.random()-0.5)*160);
-  const idx = G.moths.indexOf(m); if(idx>=0) G.moths.splice(idx,1);
-  sfx.splash();
-}
-function scatterMoths(){
-  const lx=G.px+15, ly=G.py-26;
-  for(const m of G.moths){
-    const d=Math.max(8,Math.hypot(m.x-lx,m.y-ly));
-    m.flee = 1.8; m.vx=(m.x-lx)/d*240; m.vy=(m.y-ly)/d*240;
-  }
-}
-function endGame(win){
-  const raw = Math.floor(G.rawScore);
-  const darkRatio = G.darkT/Math.max(G.t,1);
-  const mult = 1 + darkRatio*0.6;
-  const score = Math.floor(raw*mult);
-  const dist = Math.floor(G.px/55);
-  // 记录与比较（localStorage，失败静默）
-  let prev={}, newBest=false;
-  try{
-    prev = JSON.parse(localStorage.getItem('iml_best')||'{}');
-    const rec = {score:Math.max(prev.score||0,score), dist:Math.max(prev.dist||0,dist)};
-    if(score>(prev.score||0)) newBest=true;
-    if(win){
-      if(!prev.winT || G.t<prev.winT){ rec.winT=Math.round(G.t); newBest=true; }
-      else rec.winT=prev.winT;
-    } else rec.winT = prev.winT||null;
-    localStorage.setItem('iml_best', JSON.stringify(rec));
-  }catch(e){}
-  G.endStats = {win, raw, mult, darkRatio, score, dist, scrollsN:G.scrollN||0, goldN:G.goldN||0,
-                prev, newBest, time:Math.round(G.t)};
-  G.mode = win?'win':'lose'; G.endT = 0;
-  if(win) sfx.win();
-}
+/* ---------- 全局游戏状态 ---------- */
+const G={};
+const P={};
+let obstacles=[],moths=[],parts=[],floaters=[];
+let lampX=0,lampY=0;
+let rec=loadRec();
+function loadRec(){try{return JSON.parse(localStorage.getItem('mothlamp'))||{dist:0,score:0,combo:0};}catch(e){return{dist:0,score:0,combo:0};}}
+function saveRec(){try{localStorage.setItem('mothlamp',JSON.stringify(rec));}catch(e){}}
+
 function startGame(){
-  resetGame();
-  G.mode='play';
-  showBanner(STAGE_MSG[1]);
-}
-
-/* ---------------- 粒子 ---------------- */
-function spawnPart(x,y,type,vx,vy){
-  G.parts.push({x,y,vx,vy,type,life:type==='ink'?0.7:(type==='ember'?1.1:1.6),
-    age:0, r:type==='ink'?3+Math.random()*4:(1+Math.random()*2)});
-}
-
-/* ---------------- 更新 ---------------- */
-function update(dt){
-  G.time += dt;
-  const playing = G.mode==='play' && !G.paused;
-  if(G.mode==='play' && !G.paused) updatePlay(dt);
-  if(G.mode==='win'||G.mode==='lose') G.endT += dt;
-  // 粒子永远更新（标题/结算画面也有氛围）
-  for(let i=G.parts.length-1;i>=0;i--){
-    const p=G.parts[i];
-    p.age+=dt; p.life-=dt;
-    p.x+=p.vx*dt; p.y+=p.vy*dt;
-    if(p.type==='ember'){ p.vy-=30*dt; p.vx*=Math.exp(-1.2*dt); }
-    if(p.type==='ash'){ p.vy+=20*dt; if(G.gustT>0) p.vx+=G.windDir*G.windStr*dt; }
-    if(p.type==='ink'){ p.vx*=Math.exp(-2*dt); p.vy*=Math.exp(-2*dt); }
-    if(p.life<=0) G.parts.splice(i,1);
-  }
-  if(G.banner){ G.banner.t-=dt; if(G.banner.t<=0) G.banner=null; }
-  G.inkFlash = Math.max(0, G.inkFlash-dt*0.8);
-  // 音频环境
-  let mothNear=0;
-  if(G.moths.length){
-    const lx=G.px+15, ly=G.py-26;
-    for(const m of G.moths) if(Math.hypot(m.x-lx,m.y-ly)<240) mothNear++;
-  }
-  sfx.update(dt,{
-    playing,
-    eff: playing?G.eff:(G.mode==='title'?0.45:0),
-    mothNear: playing?mothNear:0,
-    gust: playing?clamp(G.gustT/0.5,0,1):0,
-    spd: playing?baseSpeed():150
+  Object.assign(G,{
+    state:'play',t:0,playT:0,mileage:0,score:0,combo:0,comboT:0,mult:1,maxCombo:0,
+    light:.5,burn:0,encircle:0,pulseCd:0,pulseGlow:0,speed:6,stage:0,
+    pagesSaved:0,chimeT:0,dimT:-9,brightT:-9,spawnX:0,lastType:'',stepT:0,
+    lampOilGrace:0,toast:'',toastT:0,deathCause:'',deathT:0,shakeT:0,
+    fallVy:0,newRec:null,paused:false
   });
+  Object.assign(P,{lane:0,laneV:0,airH:0,vy:0,onGround:true,duck:false,duckK:0,
+    jumpT:0,falling:false,runPhase:0,spin:0});
+  obstacles=[];moths=[];parts=[];floaters=[];
+  G.spawnX=W*.3+560; // 开局留一段空跑
+  toast(STAGE_NAMES[0]);
+}
+function toast(s){G.toast=s;G.toastT=2.4;}
+function addFloat(x,y,txt,col){floaters.push({x,y,txt,col:col||'#e8c877',age:0});}
+function addPart(o){if(parts.length<420)parts.push(o);} // 容量上限池
+function calcMult(c){return c>=12?3:c>=8?2:c>=4?1.5:1;}
+
+/* ---------- 障碍生成 ---------- */
+function targetSpeed(){
+  const st=G.stage;
+  let s=st===0?6:st===1?7.8:st===2?8.6:9;
+  if(st===3)s*=Math.min(2.2,1+Math.floor((G.mileage-1500)/200)*.1); // 夜行：每 200 米 +10%
+  return s;
+}
+function pickType(){
+  const st=G.stage;
+  const T=[
+    [['gap',.55],['none',.45]],
+    [['gap',.3],['lintel',.3],['pages',.25],['none',.15]],
+    [['gap',.2],['lintel',.18],['pages',.15],['ink',.2],['shelf',.15],['shadow',.12]],
+    [['gap',.24],['lintel',.18],['pages',.14],['ink',.16],['shelf',.12],['shadow',.16]]
+  ][st];
+  let r=Math.random()*T.reduce((s,e)=>s+e[1],0),type=T[T.length-1][0];
+  for(const[t,w]of T){if(r<w){type=t;break;}r-=w;}
+  if(type===G.lastType&&Math.random()<.6){ // 避免连续重复
+    const alt=T.filter(e=>e[0]!==type&&e[0]!=='none');
+    if(alt.length)type=alt[Math.floor(Math.random()*alt.length)][0];
+  }
+  return type;
+}
+function trySpawn(){
+  const wx=G.mileage*PX;
+  while(G.spawnX<wx+W+400){
+    const x=G.spawnX,type=G.stage>=0?pickType():'gap';
+    G.lastType=type;
+    const sp=G.speed*PX;
+    if(type==='gap')obstacles.push({type,x0:x,x1:x+clamp(sp*rand(.3,.6),60,280)});
+    else if(type==='lintel')obstacles.push({type,x0:x,x1:x+96});
+    else if(type==='pages')obstacles.push({type,x0:x,x1:x+30,burn:false,counted:false,n:Math.floor(rand(3,6)),ph:rand(0,6)});
+    else if(type==='ink')obstacles.push({type,x0:x,x1:x+sp*rand(.5,.9),dir:Math.random()<.5?-1:1});
+    else if(type==='shelf')obstacles.push({type,x0:x,x1:x+74,h:118,ph:rand(0,6),burn:0,hCur:0});
+    else if(type==='shadow')obstacles.push({type,x0:x,x1:x+62});
+    G.spawnX+=Math.max(sp*rand(1.0,1.9)-G.stage*40,260); // 越后越密
+  }
 }
 
+/* ---------- 灯焰脉冲 ---------- */
+function firePulse(){
+  G.pulseCd=5;G.pulseGlow=1;
+  AU.pulse();addFloat(lampX,lampY-46,'灯焰脉冲','#ffe9b0');
+  for(const m of moths){ // 冲击波震散蛾群
+    const d=Math.hypot(m.x-lampX,m.y-lampY);
+    if(d<270){m.mode='flee';m.fleeT=1.4;
+      G.combo++;G.comboT=2.5;G.mult=calcMult(G.combo);
+      G.maxCombo=Math.max(G.maxCombo,G.combo);
+      const pts=Math.round(30*G.mult);G.score+=pts;
+      addFloat(m.x,m.y,'+'+pts,'#cfd6e4');}
+  }
+}
+
+/* ---------- 死亡与结算 ---------- */
+const DEATH_TXT={
+  fall:'坠入梁隙 · 灯落墨池',hit:'撞上暗障 · 行止于此',
+  moths:'墨潮吞没了灯火',fire:'书页燃尽 · 书院起火'
+};
+function die(cause){
+  if(G.state!=='play'&&G.state!=='chime')return;
+  G.state='dying';G.deathCause=cause;G.deathT=1.5;G.shakeT=.4;
+  if(cause==='fire')AU.fire();else AU.hit();
+}
+function endGame(){
+  const d=Math.floor(G.mileage),s=Math.floor(G.score),c=G.maxCombo;
+  G.newRec={dist:d>rec.dist,score:s>rec.score,combo:c>rec.combo};
+  rec={dist:Math.max(rec.dist,d),score:Math.max(rec.score,s),combo:Math.max(rec.combo,c)};
+  saveRec();AU.over();
+  G.state='over';
+}
+
+/* ---------- 更新 ---------- */
 function updatePlay(dt){
-  G.t += dt;
-  // 阶段播报
-  const st = stageIdx()+1;
-  if(st!==G.lastStage){ G.lastStage=st; showBanner(STAGE_MSG[st]); if(st>=3) G.goldT=Math.min(G.goldT,6); }
-  // 速度（被扑灯后短暂减速）
-  G.slowT = Math.max(0,G.slowT-dt);
-  G.hitCd = Math.max(0,G.hitCd-dt);
-  const spd = baseSpeed()*(G.slowT>0?0.55:1);
-  // —— 灯：目标档位调节 + 平滑过渡 ——
-  const up = keys['ArrowUp'], dn = keys['ArrowDown']||keys[' '];
-  if(up) G.lampT = clamp(G.lampT + 0.65*dt, 0, 1);
-  if(dn) G.lampT = clamp(G.lampT - 0.65*dt, 0, 1);
-  G.lampV += clamp(G.lampT-G.lampV, -0.9*dt, 0.9*dt);
-  G.blindT = Math.max(0, G.blindT-dt);
-  // 屏息（Shift）：压灯 1.5s，冷却 8s
-  G.breathCd = Math.max(0, G.breathCd-dt);
-  if(G.breathT>0) G.breathT -= dt;
-  if(G.breathCd===0 && G.breathWasCd){ sfx.readyPing(); }
-  G.breathWasCd = G.breathCd>0;
-  // 有效亮度
-  let eff = G.lampV;
-  if(G.blindT>0) eff = 0;
-  if(G.breathT>0) eff = Math.min(eff, (G.breathT/1.5)*0.12);
-  G.eff = eff;
-  G.avgB += (eff-G.avgB)*dt*0.5;
-  if(eff<0.4) G.darkT += dt;
-  const visionR = G.blindT>0 ? 55+Math.sin(G.time*17)*6 : 70 + eff*340;
-
-  // —— 移动 ——
-  if(G.falling){
-    G.vy += 900*dt; G.py += G.vy*dt;
-    if(G.py > beamTop+260) endGame(false);
-    G.cam = G.px - W*0.36;
-    return;
+  G.playT+=dt;
+  // 晨钟过场计时
+  if(G.state==='chime'){
+    G.chimeT-=dt;
+    if(G.chimeT<=0){
+      G.stage++;
+      if(G.stage===3){G.state='play';toast(STAGE_NAMES[3]);}
+      else{G.state='play';toast(STAGE_NAMES[G.stage]);}
+    }
+  }else if(G.stage<3&&G.mileage>=CHIME_M[G.stage]){ // 触发晨钟
+    G.state='chime';G.chimeT=3.6;
+    const award=G.pagesSaved*200;
+    if(award>0){G.score+=award;addFloat(W*.5,H*.42,'护页 ×'+G.pagesSaved+'  ·  +'+award,'#ffe9b0');}
+    G.pagesSaved=0;G.burn=0;G.encircle=0;G.lampOilGrace=26;
+    for(const m of moths){m.mode='flee';m.fleeT=2;}
+    AU.chime();
   }
-  if(G.hop){ // 跃步跨缺口：横向位置受控插值
-    G.hop.t += dt;
-    const k = Math.min(1, G.hop.t/G.hop.dur);
-    G.px = lerp(G.hop.x0, G.hop.x1, k);
-    G.anchor = G.px - G.offset;
-    G.py = beamTop - 54*Math.sin(Math.PI*k);
-    if(k>=1){ G.hop.g.hopped=true; G.hop=null; G.py=beamTop; }
-  } else {
-    let mvx = 0;
-    if(keys['ArrowLeft']||keys['a']) mvx -= 150;
-    if(keys['ArrowRight']||keys['d']) mvx += 150;
-    if(G.gustT>0) mvx += G.windDir*G.windStr*0.9;
-    G.offset = clamp(G.offset + mvx*dt, -115, 115);
-    G.anchor += spd*dt;
-    G.px = G.anchor + G.offset;
-    G.py = beamTop;
-    // 脚步声与迈步动画
-    G.stepPh += spd*dt*0.045;
-    G.stepAcc += spd*dt;
-    if(G.stepAcc>34){ G.stepAcc=0; if(eff>0.02) sfx.step(); }
+  G.lampOilGrace=Math.max(0,G.lampOilGrace-dt);
+  // 里程与速度
+  const invuln=G.state==='chime';
+  G.speed=lerp(G.speed,targetSpeed(),1.5*dt);
+  const eff=G.speed*(1-G.encircle/100*.45); // 被围困减速
+  const dm=eff*dt;
+  G.mileage+=dm;G.score+=10*dm;
+  const wx=G.mileage*PX;
+  // 灯焰调节
+  let dl=0;
+  if(IN.bright)dl+=.55;
+  if(IN.dim)dl-=.8;
+  if(!IN.bright&&!IN.dim)dl=(G.stage===3&&G.lampOilGrace<=0)?-.12:-.02; // 夜行灯焰自然衰减
+  G.light=clamp(G.light+dl*dt,0,1);
+  // 焚页值：高亮累积、压暗消退
+  if(G.light>.55)G.burn+=(G.light-.55)*34*dt;
+  else if(G.light<.45)G.burn-=8*dt;
+  G.burn=clamp(G.burn,0,100);
+  if(G.burn>=100&&!invuln)return die('fire');
+  // 玩家横向移动
+  let ax=0;
+  if(IN.left)ax-=1;if(IN.right)ax+=1;
+  const ink=obstacles.find(o=>o.type==='ink'&&wx+P.lane>o.x0&&wx+P.lane<o.x1);
+  if(ink){ // 墨渍滑坡：惯性漂移、操控减弱、跳跃削弱
+    P.laneV+=ink.dir*150*dt;ax*=.45;
+    if(Math.random()<dt*8)addPart({x:lampX+rand(-10,10),y:beamY-4,vx:rand(-15,15),vy:rand(-40,-10),life:.6,age:0,tp:'ink',sz:rand(1,3)});
   }
-  G.cam = G.px - W*0.36;
-  ensureWorld(G.cam + W + 900);
-
-  // —— 缺口判定 ——
-  const grounded = !G.hop && !G.falling;
-  if(grounded){
-    for(const g of G.gaps){
-      if(g.x1 < G.px-200 || g.x0 > G.px+200) continue;
-      if(G.px>g.x0+4 && G.px<g.x1-4){
-        if(g.hopped){ doFall('gap'); }        // 跃过后倒退回缺口 = 坠落
-        else if(g.revealed){ startHop(g,G.px); }
-        else { doFall('gap'); }
-        break;
+  P.laneV=clamp(P.laneV+ax*900*dt-P.laneV*(ink?1.5:6)*dt,-180,180);
+  P.lane=clamp(P.lane+P.laneV*dt,-52,52);
+  // 跳跃 / 俯身
+  P.duck=IN.duck&&P.onGround&&!P.falling;
+  P.duckK=lerp(P.duckK,P.duck?1:0,10*dt);
+  if(IN.jump&&P.onGround&&!P.falling){
+    P.vy=-400;P.onGround=false;P.jumpT=0;AU.jump();
+  }
+  if(!P.onGround&&!P.falling){
+    P.jumpT+=dt;
+    const g=(IN.jump&&P.jumpT<.3)?760:1500; // 长按跳更高
+    P.vy+=g*dt;P.airH-=P.vy*dt;
+    if(P.airH<=0){P.airH=0;P.vy=0;P.onGround=true;AU.foot(true);}
+  }
+  // 灯位（屏幕系，蛾与光圈的目标）
+  const ph=lerp(54,26,P.duckK);
+  lampX=W*.3+P.lane+15;lampY=beamY-P.airH-ph+10-P.duckK*14;
+  // 脉冲：J/K（或左/右键）快速连按
+  G.pulseCd=Math.max(0,G.pulseCd-dt);
+  G.pulseGlow=Math.max(0,G.pulseGlow-dt/1.2);
+  if(G.pulseCd<=0&&Math.abs(G.dimT-G.brightT)<.3)firePulse();
+  // 障碍生成与判定
+  if(!invuln)trySpawn();
+  const pw=22,pTop=beamY-P.airH-ph,pFoot=beamY-P.airH;
+  const px0=wx+P.lane-pw/2,px1=wx+P.lane+pw/2;
+  for(let i=obstacles.length-1;i>=0;i--){
+    const o=obstacles[i];
+    if(o.x1<wx-260){obstacles.splice(i,1);continue;}
+    const ov=px1>o.x0&&px0<o.x1; // 水平重叠
+    if(o.type==='gap'){
+      if(ov&&P.onGround&&!invuln){P.falling=true;P.fallVy=40;die('fall');}
+    }else if(o.type==='lintel'){
+      if(ov&&pTop<beamY-40&&!invuln)die('hit');
+    }else if(o.type==='shadow'){
+      if(ov&&pFoot>beamY-21&&!invuln)die('hit'); // 影障必须跳过
+    }else if(o.type==='shelf'){
+      o.hCur=o.h*(.55+.45*Math.sin(G.t*.8+o.ph));
+      const top=beamY-o.hCur;
+      if(ov&&pFoot>top&&pTop<beamY&&!invuln)die('hit');
+      if(G.light>.72&&Math.abs(o.x0-wx)<170&&!invuln){ // 高亮灯光烧书架
+        o.burn+=dt*G.light*.22;
+        if(Math.random()<dt*14)addPart({x:lampX+rand(-8,20),y:lampY+rand(-6,6),vx:rand(-12,12),vy:rand(-55,-20),life:1,age:0,tp:'ash',sz:rand(1.5,3)});
+        if(o.burn>=1){
+          G.score+=100;addFloat(lampX,lampY-30,'烧障 +100','#ffb37a');
+          for(let k=0;k<14;k++)addPart({x:lampX+rand(20,60),y:lampY+rand(-30,30),vx:rand(-30,30),vy:rand(-70,-10),life:1.3,age:0,tp:'ash',sz:rand(2,4)});
+          obstacles.splice(i,1);continue;
+        }
+      }
+    }else if(o.type==='pages'){
+      if(!o.counted&&o.x0<wx-40){o.counted=true;if(!o.burn){G.pagesSaved++;AU.savePage();}} // 护页计数
+      if(!o.burn&&Math.abs(o.x0-wx-P.lane)<50&&G.light>.45){ // 高灯焰点燃书页
+        o.burn=true;G.burn=Math.min(100,G.burn+10);
+        addFloat(lampX+20,lampY-24,'焚页 +10','#ff8f6b');
+        for(let k=0;k<10;k++)addPart({x:lampX+rand(0,40),y:lampY+rand(-20,20),vx:rand(-25,25),vy:rand(-60,-15),life:1.4,age:0,tp:'ash',sz:rand(1.5,3.5)});
       }
     }
   }
-  // 缺口"被照亮"：足够亮且进入视野，累计 0.18s
-  for(const g of G.gaps){
-    if(g.revealed || g.x1 < G.px-100 || g.x0 > G.px+visionR*1.1) continue;
-    const d = Math.min(Math.abs(g.x0-G.px), Math.abs(g.x1-G.px));
-    if(d < visionR*0.95 && eff>0.35){
-      g.rt += dt;
-      if(g.rt>0.18) g.revealed = true;
+  // 蛾群数量管理（密度与亮度、程数、潮汐联动）
+  let cap=6+G.stage*4+(G.light>.5?(G.light-.5)*22:0);
+  if(G.stage===3)cap*=.7+.9*(.5+.5*Math.sin(G.t*.22)); // 夜行蛾潮波浪
+  cap=Math.floor(Math.max(1,Math.min(cap,42)));
+  if(moths.length<cap&&Math.random()<dt*6){
+    const side=Math.random();let mx,my;
+    if(side<.4){mx=rand(0,W);my=-20;}else if(side<.7){mx=-20;my=rand(0,H*.7);}else{mx=W+20;my=rand(0,H*.7);}
+    moths.push({x:mx,y:my,vx:0,vy:0,t:rand(0,6),sz:rand(3.6,6.5),r:rand(22,70),
+      a:rand(0,6.28),w:rand(1.5,3)*(Math.random()<.5?-1:1),f:rand(5,9),mode:'seek',fleeT:0});
+  }
+  // 脚步声节拍
+  if(P.onGround&&!P.falling){
+    G.stepT+=eff*dt;
+    if(G.stepT>PX*.8){G.stepT=0;AU.foot(P.duck);}
+  }
+  // 灯焰火星
+  if(Math.random()<dt*(2+G.light*10))
+    addPart({x:lampX+rand(-3,3),y:lampY-8,vx:rand(-10,10),vy:rand(-45,-20),life:rand(.4,.8),age:0,tp:'spark',sz:rand(1,2)});
+  // 里程碑浮字
+  if(Math.floor(G.mileage)%100===0&&Math.floor(G.mileage)>0&&dm>0&&Math.floor((G.mileage-dm)/100)!==Math.floor(G.mileage/100))
+    addFloat(W*.3,H*.3,Math.floor(G.mileage)+' 米','#e8c877');
+}
+function updateMoths(dt){
+  let near=0;
+  for(let i=moths.length-1;i>=0;i--){
+    const m=moths[i];m.t+=dt;
+    let tx,ty;
+    if(m.mode==='flee'||G.light<.32){ // 压暗：蛾群散去
+      m.mode='flee';
+      const d=Math.hypot(m.x-lampX,m.y-lampY)||1;
+      tx=m.x+(m.x-lampX)/d*300;ty=m.y+(m.y-lampY)/d*300;
+      m.fleeT-=dt;
+      if(m.fleeT<=0&&(m.x<-60||m.x>W+60||m.y<-60||m.y>H+60)){moths.splice(i,1);continue;}
+      if(G.light>.4&&m.fleeT<=0)m.mode='seek';
+    }else{ // 扑火：绕灯轨道
+      m.a+=m.w*dt;
+      tx=lampX+Math.cos(m.a)*m.r;ty=lampY+Math.sin(m.a*1.3)*m.r*.6;
     }
-  }
-  // —— 焦洞：高亮烧灼脚下书页 ——
-  if(grounded){
-    const ti = Math.floor(G.px/TW);
-    const tl = G.tiles.get(ti);
-    if(tl && tl.burn>=1){ doFall('hole'); }
-  }
-  const bc = G.px+8;
-  for(let i=Math.floor((bc-75)/TW); i<=Math.floor((bc+75)/TW); i++){
-    if(gapCovers(i*TW,(i+1)*TW)) continue;
-    const d = Math.abs((i+0.5)*TW - bc);
-    if(d<75 && eff>0.2){
-      const tile = getTile(i);
-      const was = tile.burn;
-      tile.burn = Math.min(1, tile.burn + dt*eff*0.36*(1-d/75*0.6));
-      if(was<1 && tile.burn>=1) for(let k=0;k<8;k++) spawnPart((i+0.5)*TW, beamTop-4,'ash',(Math.random()-0.5)*90,-Math.random()*120);
-      if(tile.burn>0.4 && Math.random()<dt*2.5) spawnPart((i+0.5)*TW, beamTop-6,'ash',(Math.random()-0.5)*40,-40-Math.random()*50);
-    }
-  }
-  // —— 灯火余烬粒子 ——
-  G.emberAcc += dt*(1+eff*10);
-  while(G.emberAcc>1){ G.emberAcc--; spawnPart(G.px+15+(Math.random()-0.5)*6, G.py-26,'ember',(Math.random()-0.5)*30,-30-Math.random()*40); }
-
-  // —— 墨蛾 ——
-  const stage = stageIdx();
-  const sf = [0.45,0.8,1.3,1.6,1.8,2.0,2.2,2.4][stage];
-  G.mothAcc += dt*(0.10+eff*1.0)*sf;
-  if(G.mothAcc>=1 && G.moths.length<16){
-    G.mothAcc -= 1;
-    spawnMoth();
-  }
-  const lx=G.px+15, ly=G.py-26;
-  for(let i=G.moths.length-1;i>=0;i--){
-    const m=G.moths[i];
-    if(m.flee>0){
-      m.flee-=dt;
-      m.vx*=Math.exp(-1.2*dt); m.vy*=Math.exp(-1.2*dt);
-    } else {
-      const dx=lx-m.x, dy=ly-m.y, d=Math.max(6,Math.hypot(dx,dy));
-      const pull=40+eff*240;
-      m.vx += (dx/d)*pull*dt + Math.sin(m.ph*7.3)*26*dt;
-      m.vy += (dy/d)*pull*dt + Math.cos(m.ph*6.1)*22*dt;
-      if(G.gustT>0){ m.vx+=G.windDir*G.windStr*0.8*dt; }
-      const dr=Math.exp(-1.4*dt); m.vx*=dr; m.vy*=dr;
-      const sp=Math.hypot(m.vx,m.vy);
-      if(sp>260){ m.vx*=260/sp; m.vy*=260/sp; }
-      if(d<15 && eff>0.05 && G.hitCd<=0){ extinguish(m); continue; }
-    }
-    m.x+=m.vx*dt; m.y+=m.vy*dt; m.ph+=dt*(4+Math.hypot(m.vx,m.vy)*0.012);
-    if(m.x < G.cam-320 || m.y>H+80) G.moths.splice(i,1);
-  }
-  // —— 金蛾（第三段起） ——
-  if(stage>=2){
-    if(G.gold){
-      const go=G.gold;
-      go.x += spd*0.82*dt; go.y = beamTop-80+Math.sin(G.time*1.7)*20; go.ph+=dt*6;
-      if(Math.hypot(go.x-G.px, go.y-(G.py-30))<24){
-        G.gold=null; G.goldT=16+Math.random()*10;
-        G.rawScore+=300; G.goldN=(G.goldN||0)+1;
-        scatterMoths(); sfx.gold();
-        showBanner('金蛾！蛾群散去 GOLD MOTH — SWARM SCATTERED');
-        for(let k=0;k<12;k++) spawnPart(go.x,go.y,'ember',(Math.random()-0.5)*140,(Math.random()-0.5)*140);
+    const dx=tx-m.x,dy=ty-m.y,d=Math.hypot(dx,dy)||1;
+    m.vx=lerp(m.vx,dx/d*135,3*dt);m.vy=lerp(m.vy,dy/d*135,3*dt);
+    m.x+=m.vx*dt+Math.sin(m.t*7+m.sz)*14*dt; // 扑动抖动
+    m.y+=m.vy*dt+Math.cos(m.t*6)*10*dt;
+    const dl=Math.hypot(m.x-lampX,m.y-lampY);
+    if(G.state==='play'||G.state==='chime'){
+      if(dl<36){near++;G.encircle+=5.5*dt;} // 贴身围困
+      if(m.mode==='seek'&&dl<46&&G.light>.55){ // 高亮烧蛾
+        G.combo++;G.comboT=2.5;G.mult=calcMult(G.combo);
+        G.maxCombo=Math.max(G.maxCombo,G.combo);
+        const pts=Math.round(50*G.mult);G.score+=pts;
+        addFloat(m.x,m.y,'+'+pts,'#ffb37a');AU.burnMoth();
+        for(let k=0;k<5;k++)addPart({x:m.x,y:m.y,vx:rand(-40,40),vy:rand(-40,40),life:.6,age:0,tp:'ink',sz:rand(1.5,3)});
+        moths.splice(i,1);continue;
       }
-      if(go.x<G.cam-200) G.gold=null;
-    } else {
-      G.goldT-=dt;
-      if(G.goldT<=0) G.gold={x:G.px+W*0.7, y:beamTop-80, ph:0};
     }
   }
-  // —— 残卷收集 ——
-  for(const s of G.scrolls){
-    if(!s.taken && Math.abs(s.x-G.px)<20 && G.py>beamTop-30){
-      s.taken=true; G.rawScore+=150; G.scrollN=(G.scrollN||0)+1; sfx.collect();
-      for(let k=0;k<6;k++) spawnPart(s.x,beamTop-10,'ember',(Math.random()-0.5)*80,-Math.random()*90);
+  if(near===0)G.encircle=Math.max(0,G.encircle-9*dt);
+  else G.encircle=Math.max(0,G.encircle-1.5*dt);
+  G.encircle=Math.min(100,G.encircle);
+  if(G.encircle>=100&&G.state==='play')die('moths');
+  G.comboT-=dt;
+  if(G.comboT<=0){G.combo=0;G.mult=1;}
+  AU.setMoth(near+moths.length*.15);
+}
+function updateParts(dt){
+  for(let i=parts.length-1;i>=0;i--){
+    const p=parts[i];p.age+=dt;
+    if(p.age>=p.life){parts[i]=parts[parts.length-1];parts.pop();continue;}
+    if(p.tp==='ink')p.vy+=420*dt;
+    else if(p.tp==='ash'){p.vy-=22*dt;p.vx+=Math.sin(p.age*6+p.sz)*22*dt;}
+    else if(p.tp==='spark'||p.tp==='fire'){p.vy-=40*dt;p.vx+=Math.sin(p.age*9)*10*dt;}
+    p.x+=p.vx*dt;p.y+=p.vy*dt;
+  }
+  for(let i=floaters.length-1;i>=0;i--){
+    const f=floaters[i];f.age+=dt;f.y-=26*dt;
+    if(f.age>1.4)floaters.splice(i,1);
+  }
+}
+function updateDying(dt){
+  G.deathT-=dt;
+  if(G.deathCause==='fall'){ // 继续坠落
+    P.fallVy+=1300*dt;P.airH-=P.fallVy*dt;
+  }else if(G.deathCause==='fire'){ // 火焰粒子蔓延
+    for(let k=0;k<5;k++)addPart({x:rand(0,W),y:beamY+rand(-6,10),vx:rand(-14,14),vy:rand(-160,-60),life:rand(.6,1.2),age:0,tp:'fire',sz:rand(2,5)});
+  }else if(G.deathCause==='moths'){
+    for(let k=0;k<3;k++)addPart({x:lampX+rand(-30,30),y:lampY+rand(-20,30),vx:rand(-20,20),vy:rand(-30,10),life:.8,age:0,tp:'ink',sz:rand(2,4)});
+  }else{P.spin=lerp(P.spin,1.4,4*dt);}
+  G.speed=lerp(G.speed,0,3*dt);
+  G.mileage+=G.speed*dt;
+  if(G.deathT<=0)endGame();
+}
+function update(dt){
+  G.t+=dt;
+  if(G.paused)return;
+  if(G.state==='play'||G.state==='chime')updatePlay(dt);
+  else if(G.state==='dying')updateDying(dt);
+  updateMoths(dt);updateParts(dt);
+  G.shakeT=Math.max(0,G.shakeT-dt);
+  G.toastT=Math.max(0,G.toastT-dt);
+  AU.setFlame(G.light);
+}
+
+/* ---------- 渲染 ---------- */
+function s2x(wx){return wx-G.mileage*PX+W*.3;}
+function softGlow(g,x,y,r,a){
+  const gr=g.createRadialGradient(x,y,0,x,y,r);
+  gr.addColorStop(0,`rgba(0,0,0,${a})`);gr.addColorStop(1,'rgba(0,0,0,0)');
+  g.fillStyle=gr;g.beginPath();g.arc(x,y,r,0,6.283);g.fill();
+}
+function drawBg(){
+  ctx.fillStyle=paperPat;ctx.fillRect(0,0,W,H);
+  const wx=G.mileage*PX;
+  // 远景：亮窗（暗罩擦除后可见窗格微光）
+  for(let i=Math.floor((wx*.15)/520)-1;i<(wx*.15+W)/520+1;i++){
+    const x=i*520-wx*.15,h0=hash(i*3.7);
+    if(x<-160||x>W+160)continue;
+    const wy=H*.22+h0*H*.1,ww=86,wh=120;
+    ctx.fillStyle='rgba(216,203,160,.9)';ctx.fillRect(x,wy,ww,wh);
+    ctx.strokeStyle='#4a4238';ctx.lineWidth=3;
+    ctx.strokeRect(x,wy,ww,wh);
+    ctx.beginPath();ctx.moveTo(x+ww/2,wy);ctx.lineTo(x+ww/2,wy+wh);
+    ctx.moveTo(x,wy+wh/2);ctx.lineTo(x+ww,wy+wh/2);ctx.stroke();
+  }
+  // 中景：书架剪影
+  for(let i=Math.floor((wx*.3)/300)-1;i<(wx*.3+W)/300+1;i++){
+    const x=i*300-wx*.3;if(x<-200||x>W+200)continue;
+    ctx.fillStyle='rgba(36,29,24,.85)';
+    const h0=H*.34+hash(i*1.3)*H*.14,sy=beamY-h0;
+    ctx.fillRect(x,sy,150,h0);
+    ctx.strokeStyle='rgba(16,13,10,.9)';ctx.lineWidth=2;
+    for(let r=1;r<4;r++){ctx.beginPath();ctx.moveTo(x,sy+h0*r/4);ctx.lineTo(x+150,sy+h0*r/4);ctx.stroke();}
+    for(let c=1;c<4;c++){ctx.beginPath();ctx.moveTo(x+c*37.5,sy);ctx.lineTo(x+c*37.5,beamY);ctx.stroke();}
+  }
+  // 近中景：垂帷木柱
+  for(let i=Math.floor((wx*.55)/230)-1;i<(wx*.55+W)/230+1;i++){
+    const x=i*230-wx*.55;if(x<-60||x>W+60)continue;
+    ctx.fillStyle='#1b1613';ctx.fillRect(x-11,0,22,beamY);
+    ctx.fillStyle='#221b15';ctx.fillRect(x-14,0,28,26); // 顶帷
+  }
+}
+function drawBeam(){
+  const wx=G.mileage*PX;
+  // 按断口分段绘制主梁
+  const gaps=obstacles.filter(o=>o.type==='gap').map(o=>[s2x(o.x0),s2x(o.x1)]).sort((a,b)=>a[0]-b[0]);
+  let segs=[[0,W]];
+  for(const[a,b]of gaps){
+    if(b<0||a>W)continue;
+    const ns=[];
+    for(const[s0,s1]of segs){
+      if(b<=s0||a>=s1){ns.push([s0,s1]);continue;}
+      if(a>s0)ns.push([s0,a]);if(b<s1)ns.push([b,s1]);
+    }
+    segs=ns;
+  }
+  for(const[s0,s1]of segs){
+    ctx.fillStyle='#2a2019';ctx.fillRect(s0,beamY,s1-s0,26);
+    ctx.fillStyle='rgba(120,96,66,.5)';ctx.fillRect(s0,beamY,s1-s0,3); // 顶棱高光
+    ctx.fillStyle='rgba(8,6,4,.6)';ctx.fillRect(s0,beamY+22,s1-s0,4);
+    for(let wxl=Math.floor(wx/PX*2)*20;wxl<wx+W;wxl+=22){ // 木纹笔触
+      const x=s2x(wxl);if(x<s0+4||x>s1-4)continue;
+      const h=hash(wxl);
+      ctx.strokeStyle=`rgba(10,8,5,${.25+h*.3})`;ctx.lineWidth=1;
+      ctx.beginPath();ctx.moveTo(x,beamY+5+h*12);ctx.lineTo(x+3,beamY+13+h*10);ctx.stroke();
     }
   }
-  // 清理身后
-  for(let i=G.scrolls.length-1;i>=0;i--) if(G.scrolls[i].x<G.cam-400) G.scrolls.splice(i,1);
-  // —— 翻书风（第四段起） ——
-  if(stage>=3){
-    G.windT-=dt;
-    if(G.windT<=0 && G.gustT<=0){
-      G.gustT=2.6; G.windDir=Math.random()<0.5?-1:1;
-      G.windStr=60+Math.random()*60; G.windT=9+Math.random()*5;
-      showBanner('翻书风 WIND');
-    }
-    if(G.gustT>0) G.gustT-=dt;
+  // 断口断面裂纹
+  for(const[a,b]of gaps){
+    if(b<0||a>W)continue;
+    ctx.strokeStyle='#100c08';ctx.lineWidth=3;
+    ctx.beginPath();ctx.moveTo(a,beamY);ctx.lineTo(a-4,beamY+26);ctx.moveTo(b,beamY);ctx.lineTo(b+4,beamY+26);ctx.stroke();
+    ctx.strokeStyle='rgba(60,48,34,.8)';ctx.lineWidth=1.5;
+    ctx.beginPath();ctx.moveTo(a,beamY+2);ctx.lineTo(a+5,beamY+14);ctx.moveTo(b,beamY+2);ctx.lineTo(b-5,beamY+16);ctx.stroke();
   }
-  // —— 通关 ——
-  if(G.px >= ENDX-30 && !G.falling) endGame(true);
-  G.rawScore += dt*10; // 存活基础分
 }
-
-function spawnMoth(){
-  const side = Math.random();
-  let x,y;
-  if(side<0.5){ x=G.px+(Math.random()<0.5?-1:1)*(W*0.55+Math.random()*180); y=beamTop-40-Math.random()*200; }
-  else { x=G.cam+Math.random()*W; y=-30-Math.random()*40; }
-  G.moths.push({x,y,vx:0,vy:0,ph:Math.random()*10,flee:0});
-}
-
-/* ---------------- 渲染 ---------------- */
-function render(){
-  const cam=G.cam, t=G.time;
-  // 天空：水墨夜色
-  const sky=ctx.createLinearGradient(0,0,0,H);
-  sky.addColorStop(0,'#0a0d17'); sky.addColorStop(0.55,'#10121e'); sky.addColorStop(1,'#151222');
-  ctx.fillStyle=sky; ctx.fillRect(0,0,W,H);
-  drawBackground(cam,t);
-  drawBeamAndTiles(cam,t);
-  drawEndLantern(cam);
-  drawScrolls(cam,t);
-  if(G.gold) drawMoth(G.gold,cam,true);
-  drawMoths(cam,t);
-  drawPlayer(cam,t);
-  drawParticles();
-  drawWarmGlow(cam);
-  drawDarkness(cam);
-  drawAmbientMoon(t);
-  drawWindStreaks(cam,t);
-  drawGrainVignette();
-  if(G.mode==='title'){ drawTitle(); return; }
-  if(G.inkFlash>0){ // 被扑灯的墨色闪暗
-    ctx.fillStyle=`rgba(6,2,8,${G.inkFlash*0.45})`;
-    ctx.fillRect(0,0,W,H);
-  }
-  drawHUD();
-  drawBanner();
-  if(G.paused && G.mode==='play') drawPauseOverlay();
-  if(G.mode==='win'||G.mode==='lose') drawEndPanel();
-}
-
-function drawBackground(cam,t){
-  // 远景窗格月光（弱视差）
-  const wx = W*0.74 - (cam*0.02)%(W*0.4), wy=H*0.16;
-  const mg=ctx.createRadialGradient(wx,wy,10,wx,wy,180);
-  mg.addColorStop(0,'rgba(150,170,205,0.14)'); mg.addColorStop(1,'rgba(150,170,205,0)');
-  ctx.fillStyle=mg; ctx.fillRect(wx-180,wy-180,360,360);
-  ctx.fillStyle='rgba(160,180,215,0.5)';
-  ctx.beginPath(); ctx.arc(wx,wy,26,0,7); ctx.fill();
-  ctx.fillStyle='#0c0f18';
-  ctx.fillRect(wx-60,wy-60,120,120);
-  ctx.fillStyle='rgba(12,15,24,0.9)';
-  for(let i=-2;i<=2;i++){ ctx.fillRect(wx-60+i*24+10,wy-58,5,116); ctx.fillRect(wx-58,wy-60+i*24+10,116,5); }
-  // 远景书架剪影
-  const p1=cam*0.22, uw=260;
-  for(let k=Math.floor(p1/uw)-1;k<(p1+W)/uw+1;k++){
-    const x=k*uw-p1, base=beamTop+16;
-    ctx.fillStyle='#0e111b';
-    ctx.fillRect(x,base-190,240,190);
-    ctx.fillStyle='#0a0d15';
-    for(let s=0;s<4;s++){
-      const sy=base-190+18+s*44;
-      ctx.fillRect(x+8,sy+30,224,6);
-      for(let b=0;b<9;b++){
-        const bh=18+hash(k*9+s*9+b)*20;
-        ctx.fillStyle=`rgba(20,25,38,${0.7+hash(k*97+b)*0.3})`;
-        ctx.fillRect(x+12+b*24, sy+30-bh, 18, bh);
+function drawObstacles(){
+  const wx=G.mileage*PX;
+  for(const o of obstacles){
+    const x0=s2x(o.x0),x1=s2x(o.x1);
+    if(x1<-60||x0>W+60)continue;
+    if(o.type==='lintel'){ // 低垂梁檐：俯身通过
+      ctx.fillStyle='#241b13';ctx.fillRect(x0,0,x1-x0,beamY-42);
+      ctx.fillStyle='rgba(130,104,72,.45)';ctx.fillRect(x0,beamY-46,x1-x0,4);
+      ctx.strokeStyle='#0e0b08';ctx.lineWidth=2;ctx.strokeRect(x0+.5,0,x1-x0-1,beamY-42);
+      for(let k=0;k<3;k++){const lx=lerp(x0+8,x1-8,hash(o.x0+k));
+        ctx.beginPath();ctx.moveTo(lx,beamY-50);ctx.lineTo(lx+3,beamY-8);ctx.stroke();}
+    }else if(o.type==='ink'){ // 墨渍滑坡
+      ctx.fillStyle='rgba(8,8,12,.92)';
+      ctx.beginPath();ctx.ellipse((x0+x1)/2,beamY+2,(x1-x0)/2,9,0,0,6.283);ctx.fill();
+      ctx.fillStyle='rgba(90,90,110,.28)';
+      ctx.beginPath();ctx.ellipse((x0+x1)/2-8,beamY,(x1-x0)/2*.6,3.5,0,0,6.283);ctx.fill();
+    }else if(o.type==='shelf'){ // 移动书架
+      const top=beamY-o.hCur;
+      ctx.fillStyle='#33261a';ctx.fillRect(x0,top,x1-x0,o.hCur);
+      ctx.strokeStyle='#120d09';ctx.lineWidth=2;ctx.strokeRect(x0,top,x1-x0,o.hCur);
+      for(let r=1;r<4;r++){const ry=top+o.hCur*r/4;
+        ctx.beginPath();ctx.moveTo(x0,ry);ctx.lineTo(x1,ry);ctx.stroke();
+        for(let c=0;c<5;c++){const bx=x0+6+c*13+hash(o.x0+r*9+c)*5;
+          ctx.fillStyle=['#4a3524','#3a2b3f','#54382a','#2d3a30'][c%4];
+          ctx.fillRect(bx,ry-14,8,13);}
       }
-      ctx.fillStyle='#0e111b';
-    }
-  }
-  // 中景垂落纸帘
-  const p2=cam*0.5;
-  for(let k=Math.floor(p2/140)-1;k<(p2+W)/140+1;k++){
-    const x=k*140-p2 + hash(k*1.7)*60, len=120+hash(k*2.3)*160;
-    const sway=Math.sin(t*0.8+k)*4 + (G.gustT>0?G.windDir*G.windStr*0.25:0);
-    ctx.fillStyle='rgba(205,195,170,0.055)';
-    ctx.beginPath();
-    ctx.moveTo(x,0); ctx.lineTo(x+26+sway*0.3,0);
-    ctx.quadraticCurveTo(x+26+sway, len*0.6, x+16+sway, len);
-    ctx.lineTo(x-6+sway, len);
-    ctx.quadraticCurveTo(x+sway*0.4, len*0.5, x, 0);
-    ctx.fill();
-  }
-  // 浮尘
-  ctx.fillStyle='rgba(200,200,190,0.06)';
-  for(let i=0;i<26;i++){
-    const mx=((hash(i*5.1)*W*1.4) - cam*0.75)% (W*1.4);
-    const my=hash(i*7.7)*beamTop*0.85 + Math.sin(t*0.5+i)*8;
-    ctx.fillRect(mx<0?mx+W*1.4:mx, my, 2,2);
-  }
-}
-
-function drawBeamAndTiles(cam,t){
-  const y=beamTop;
-  // 非缺口区间
-  const view0=cam-60, view1=cam+W+60;
-  const gs=[];
-  for(const g of G.gaps){ if(g.x1>view0 && g.x0<view1) gs.push(g); }
-  gs.sort((a,b)=>a.x0-b.x0);
-  const segs=[]; let cur=view0;
-  for(const g of gs){ if(g.x0>cur) segs.push([cur,Math.min(g.x0,view1)]); cur=Math.max(cur,g.x1); }
-  if(cur<view1) segs.push([cur,view1]);
-  // 梁体
-  for(const [a,b] of segs){
-    ctx.fillStyle='#221a12'; ctx.fillRect(a-cam,y,b-a,15);
-    ctx.fillStyle='#33261a'; ctx.fillRect(a-cam,y,b-a,3);
-    ctx.fillStyle='#120d08'; ctx.fillRect(a-cam,y+13,b-a,2);
-  }
-  // 断口锯齿
-  for(const g of gs){
-    const x0=g.x0-cam, x1=g.x1-cam;
-    ctx.fillStyle='#1a130c';
-    ctx.beginPath(); ctx.moveTo(x0,y); ctx.lineTo(x0+8,y+6); ctx.lineTo(x0+3,y+15); ctx.lineTo(x0-4,y+10); ctx.closePath(); ctx.fill();
-    ctx.beginPath(); ctx.moveTo(x1,y); ctx.lineTo(x1-8,y+7); ctx.lineTo(x1-2,y+15); ctx.lineTo(x1+5,y+9); ctx.closePath(); ctx.fill();
-  }
-  // 书页瓦片
-  for(let i=Math.floor(view0/TW); i<=Math.floor(view1/TW); i++){
-    if(gapCovers(i*TW,(i+1)*TW)) continue;
-    const tile=getTile(i), b=tile.burn;
-    const x=i*TW-cam, hh=tile.h;
-    if(b>=1){ // 焦洞：黑色深洞 + 焦黄卷边
-      ctx.fillStyle='#050308'; ctx.fillRect(x,y-hh,TW,hh+4);
-      const eg=ctx.createLinearGradient(x,y-hh,x,y);
-      eg.addColorStop(0,'rgba(110,52,20,0.9)'); eg.addColorStop(0.5,'rgba(50,22,10,0.8)'); eg.addColorStop(1,'rgba(0,0,0,0)');
-      ctx.fillStyle=eg; ctx.fillRect(x,y-hh,TW,4);
-      ctx.strokeStyle='rgba(120,60,24,0.7)'; ctx.lineWidth=1.5;
-      ctx.beginPath(); ctx.moveTo(x+4,y-hh); ctx.quadraticCurveTo(x+10,y-hh-4,x+16,y-hh); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(x+TW-4,y-hh); ctx.quadraticCurveTo(x+TW-12,y-hh-5,x+TW-18,y-hh); ctx.stroke();
-      continue;
-    }
-    // 未燃→焦黑 插值
-    const r=Math.round(lerp(138,26,b)), g2=Math.round(lerp(124,18,b)), bl=Math.round(lerp(90,13,b));
-    ctx.fillStyle=`rgb(${r},${g2},${bl})`;
-    ctx.fillRect(x,y-hh,TW,hh);
-    ctx.fillStyle=`rgba(60,48,30,${0.35-b*0.3})`;
-    ctx.fillRect(x,y-hh,TW,1.5);
-    if(b>0.5){ // 内部余火
-      ctx.fillStyle=`rgba(255,120,40,${(b-0.5)*0.7})`;
-      ctx.fillRect(x+TW*0.3,y-hh+1,TW*0.4,2);
-    }
-    if(b>0.15){ // 焦斑边缘
-      ctx.strokeStyle=`rgba(20,12,8,${b})`; ctx.lineWidth=2;
-      ctx.beginPath(); ctx.moveTo(x+6,y-hh+1); ctx.quadraticCurveTo(x+TW*0.5,y-hh+3+hash(i)*3,x+TW-6,y-hh+1); ctx.stroke();
+      if(o.burn>0){ // 被灯光烧灼的焦痕
+        ctx.fillStyle=`rgba(255,120,40,${o.burn*.7})`;
+        ctx.fillRect(x0,top+o.hCur*(1-o.burn),x1-x0,o.hCur*o.burn);
+      }
+    }else if(o.type==='shadow'){ // 影障：暗处几乎不可见的凸梁
+      ctx.fillStyle='#1c1610';ctx.fillRect(x0,beamY-24,x1-x0,24);
+      ctx.fillStyle='rgba(90,74,52,.5)';ctx.fillRect(x0,beamY-24,x1-x0,2);
+    }else if(o.type==='pages'){ // 悬书页串
+      const sway=Math.sin(G.t*1.3+o.ph)*6;
+      ctx.strokeStyle='#3a3227';ctx.lineWidth=1;
+      ctx.beginPath();ctx.moveTo((x0+x1)/2,0);ctx.lineTo((x0+x1)/2+sway,beamY-120);ctx.stroke();
+      for(let k=0;k<o.n;k++){
+        const py=beamY-118+k*24,sw=sway*(1+k*.15);
+        if(o.burn){ctx.fillStyle='#1a1512';ctx.fillRect(x0-6+sw,py,20,18);}
+        else{
+          ctx.fillStyle='#e6dcc2';ctx.fillRect(x0-6+sw,py,20,18);
+          ctx.strokeStyle='rgba(120,105,70,.6)';ctx.lineWidth=1;ctx.strokeRect(x0-6+sw,py,20,18);
+          ctx.beginPath();ctx.moveTo(x0-2+sw,py+6);ctx.lineTo(x0+10+sw,py+6);ctx.moveTo(x0-2+sw,py+11);ctx.lineTo(x0+8+sw,py+11);ctx.stroke();
+        }
+      }
     }
   }
 }
-
-function drawScrolls(cam,t){
-  for(const s of G.scrolls){
-    if(s.taken || s.x<cam-40 || s.x>cam+W+40) continue;
-    const x=s.x-cam, y=beamTop-8+Math.sin(t*2+s.x)*1.5;
-    ctx.save(); ctx.translate(x,y);
-    ctx.fillStyle='#c9b globalization';
-    ctx.fillStyle='#c6b48e';
-    rr(ctx,-8,-4,16,8,3); ctx.fill();
-    ctx.strokeStyle='#8a7a58'; ctx.lineWidth=1.5;
-    ctx.beginPath(); ctx.moveTo(-8,0); ctx.lineTo(8,0); ctx.stroke();
-    ctx.fillStyle='#a08c62';
-    ctx.beginPath(); ctx.arc(-8,0,3.4,0,7); ctx.arc(8,0,3.4,0,7); ctx.fill();
-    ctx.restore();
-  }
+function drawFlame(x,y,s,t){
+  const j=1+.15*Math.sin(t*13)+.1*Math.sin(t*7.3);
+  const h=s*j*2.2;
+  const g=ctx.createLinearGradient(x,y-h,x,y);
+  g.addColorStop(0,'#fff3c8');g.addColorStop(.4,'#ffb347');g.addColorStop(1,'#e05a2b');
+  ctx.fillStyle=g;
+  ctx.beginPath();
+  ctx.moveTo(x,y);
+  ctx.quadraticCurveTo(x-s*j,y-h*.5,x,y-h);
+  ctx.quadraticCurveTo(x+s*j,y-h*.5,x,y);
+  ctx.fill();
 }
-
-function drawMoths(cam,t){
-  for(const m of G.moths) drawMoth(m,cam,false);
-}
-function drawMoth(m,cam,gold){
-  const x=m.x-cam, y=m.y;
-  const flap=Math.sin(m.ph*9)*0.9;
-  ctx.save(); ctx.translate(x,y);
-  const body = gold?'#e8b64c':'#0c0e15';
-  const vein = gold?'#a8823a':'#1e2230';
-  for(const s of [-1,1]){
-    const a=flap*s;
-    ctx.fillStyle=body;
-    ctx.beginPath();
-    ctx.moveTo(0,0);
-    ctx.bezierCurveTo(s*9,-7+a*4, s*17,1+a*7, s*7,7+a*2);
-    ctx.bezierCurveTo(s*3,4, s*2,2, 0,0);
-    ctx.fill();
-    ctx.strokeStyle=vein; ctx.lineWidth=0.8;
-    ctx.beginPath(); ctx.moveTo(0,0); ctx.quadraticCurveTo(s*10,-1+a*4, s*14,2+a*5); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(0,1); ctx.quadraticCurveTo(s*8,3+a*2, s*9,6+a*2); ctx.stroke();
+function drawPlayer(){
+  const x=W*.3+P.lane,foot=beamY-P.airH;
+  const duck=P.duckK,spin=G.state==='dying'&&G.deathCause==='hit'?P.spin:0;
+  ctx.save();ctx.translate(x,foot);ctx.rotate(spin);
+  ctx.strokeStyle='#17151a';ctx.fillStyle='#17151a';ctx.lineCap='round';
+  const ph=P.runPhase,lg=duck?.62:1;
+  // 双腿（跑动摆动，跳跃收腿）
+  const air=P.onGround?0:1;
+  for(const s of[-1,1]){
+    const a=air? .5*s : Math.sin(ph+s*Math.PI)*.75;
+    ctx.lineWidth=3.4;
+    ctx.beginPath();ctx.moveTo(0,-24*lg);
+    ctx.lineTo(Math.sin(a)*11,-24*lg+Math.cos(a)*0);
+    ctx.lineTo(Math.sin(a)*13+2,-Math.max(0,Math.cos(a))*10*lg);
+    ctx.stroke();
   }
-  ctx.fillStyle=gold?'#c99a3a':'#0a0c12';
-  ctx.beginPath(); ctx.ellipse(0,1,2.2,4,0,0,7); ctx.fill();
-  if(gold){ // 金蛾微光
-    ctx.fillStyle=`rgba(255,220,130,${0.25+Math.sin(m.ph*3)*0.1})`;
-    ctx.beginPath(); ctx.arc(0,0,12,0,7); ctx.fill();
-  }
+  // 躯干（前倾）
+  const lean=.16+duck*.7;
+  ctx.lineWidth=6;
+  ctx.beginPath();ctx.moveTo(0,-24*lg);
+  ctx.lineTo(Math.sin(lean)*16,-44*lg+duck*8);ctx.stroke();
+  // 头
+  ctx.beginPath();ctx.arc(Math.sin(lean)*18+2,-50*lg+duck*9,5.5,0,6.283);ctx.fill();
+  // 后摆手臂
+  ctx.lineWidth=3;
+  ctx.beginPath();ctx.moveTo(Math.sin(lean)*10,-40*lg);
+  ctx.lineTo(-Math.sin(ph)*9-4,-30*lg);ctx.stroke();
+  // 前举提灯臂
+  ctx.beginPath();ctx.moveTo(Math.sin(lean)*12,-42*lg+duck*4);
+  ctx.lineTo(15-duck*4,-36*lg+duck*16);ctx.stroke();
   ctx.restore();
+  // 灯笼（世界位置由 lampX/lampY 已算好，直接画）
+  const lx=lampX,ly=lampY;
+  ctx.strokeStyle='#2b2620';ctx.lineWidth=1.6;
+  ctx.beginPath();ctx.moveTo(lx-1,ly-14);ctx.lineTo(lx+3,ly-7);ctx.stroke(); // 提梁
+  ctx.fillStyle='#c99a4c';
+  ctx.beginPath();ctx.ellipse(lx,ly,7,9,0,0,6.283);ctx.fill();
+  ctx.strokeStyle='#5a4526';ctx.lineWidth=1.4;
+  ctx.beginPath();ctx.ellipse(lx,ly,7,9,0,0,6.283);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(lx-7,ly);ctx.lineTo(lx+7,ly);ctx.stroke();
+  drawFlame(lx,ly+2,2.4+G.light*4.6,G.t);
 }
-
-function drawPlayer(cam,t){
-  const px=G.px-cam, py=G.py;
-  const step=G.stepPh;
-  ctx.save(); ctx.translate(px,py);
-  if(G.falling) ctx.rotate(Math.min(1.2,(py-beamTop)/150));
-  // 腿
-  ctx.strokeStyle='#1b2030'; ctx.lineWidth=3.5; ctx.lineCap='round';
-  const l1=G.hop? -4:Math.sin(step)*6, l2=G.hop? 4:Math.sin(step+Math.PI)*6;
-  ctx.beginPath(); ctx.moveTo(-2,-13); ctx.lineTo(-2+l1,-1); ctx.stroke();
-  ctx.beginPath(); ctx.moveTo(2,-13); ctx.lineTo(2+l2,-1); ctx.stroke();
-  // 袍身
-  ctx.fillStyle='#2b3145';
-  ctx.beginPath(); ctx.moveTo(-7,-13); ctx.lineTo(7,-13); ctx.lineTo(9,-30); ctx.lineTo(-9,-30); ctx.closePath(); ctx.fill();
-  ctx.fillStyle='#6b4a2c'; ctx.fillRect(-8,-22,17,2); // 腰带
-  // 头与冠
-  ctx.fillStyle='#8f755c'; ctx.beginPath(); ctx.arc(2,-35,4.6,0,7); ctx.fill();
-  ctx.fillStyle='#12141d'; ctx.fillRect(-3,-41,10,4);
-  ctx.beginPath(); ctx.arc(2,-43,2,0,7); ctx.fill();
-  // 提灯手臂与杆
-  ctx.strokeStyle='#1b2030'; ctx.lineWidth=2.6;
-  ctx.beginPath(); ctx.moveTo(4,-27); ctx.lineTo(13,-38); ctx.stroke();
-  ctx.beginPath(); ctx.moveTo(13,-38); ctx.lineTo(15,-32); ctx.stroke();
-  ctx.restore();
-  drawLantern(px+15, py-24);
-}
-
-function drawLantern(sx,sy){
-  const eff=G.eff, fl=0.75+0.22*Math.sin(G.time*11)+0.08*Math.sin(G.time*23);
-  ctx.save(); ctx.translate(sx,sy);
-  // 吊绳
-  ctx.strokeStyle='#14110c'; ctx.lineWidth=1.5;
-  ctx.beginPath(); ctx.moveTo(0,-9); ctx.lineTo(0,-14); ctx.stroke();
-  // 灯体
-  rr(ctx,-6.5,-8,13,16,3.5);
-  ctx.fillStyle='#1c1712'; ctx.fill();
-  if(eff>0.02){ // 内芯暖光
-    const ig=ctx.createRadialGradient(0,0,1,0,0,8);
-    ig.addColorStop(0,`rgba(255,200,110,${0.9*eff*fl})`);
-    ig.addColorStop(1,'rgba(255,150,60,0)');
-    ctx.fillStyle=ig; rr(ctx,-6.5,-8,13,16,3.5); ctx.fill();
-  }
-  // 骨架
-  ctx.strokeStyle='#0e0b08'; ctx.lineWidth=1;
-  ctx.beginPath(); ctx.moveTo(-3,-8); ctx.lineTo(-3,8); ctx.moveTo(3,-8); ctx.lineTo(3,8); ctx.stroke();
-  // 顶底盖
-  ctx.fillStyle='#26201a'; ctx.fillRect(-7,-10,14,3); ctx.fillRect(-7,8,14,2.5);
-  // 火苗
-  if(eff>0.03){
-    ctx.fillStyle=`rgba(255,225,150,${0.85*eff*fl})`;
-    ctx.beginPath();
-    ctx.moveTo(0,4.5);
-    ctx.quadraticCurveTo(3.2*eff, 1.5, 0, -4-3*eff*fl);
-    ctx.quadraticCurveTo(-3.2*eff, 1.5, 0, 4.5);
-    ctx.fill();
-  }
-  ctx.restore();
-}
-
-function drawParticles(){
-  for(const p of G.parts){
-    const x=p.x-G.cam, k=1-p.life/(p.type==='ink'?0.7:(p.type==='ember'?1.1:1.6));
-    if(p.type==='ink'){
-      ctx.fillStyle=`rgba(10,10,18,${0.7*(1-k)})`;
-      ctx.beginPath(); ctx.arc(x,p.y,p.r*(1+k*1.8),0,7); ctx.fill();
-    } else if(p.type==='ember'){
-      ctx.fillStyle=`rgba(255,${170-Math.round(k*80)},70,${0.8*(1-k)})`;
-      ctx.fillRect(x,p.y,p.r,p.r);
-    } else {
-      ctx.fillStyle=`rgba(150,145,135,${0.5*(1-k)})`;
-      ctx.fillRect(x,p.y,p.r,p.r*0.8);
-    }
-  }
-}
-
-function drawEndLantern(cam){
-  const x=ENDX+90-cam;
-  if(x<-100||x>W+200) return;
-  ctx.save(); ctx.translate(x,beamTop);
-  ctx.fillStyle='#1a1510'; ctx.fillRect(-22,-6,44,10); // 石座
-  ctx.fillRect(-4,-60,8,54);                            // 灯柱
-  ctx.strokeStyle='#14110c'; ctx.lineWidth=2;
-  ctx.beginPath(); ctx.moveTo(0,-58); ctx.lineTo(0,-52); ctx.stroke();
-  // 大灯笼
-  rr(ctx,-14,-46,28,34,6); ctx.fillStyle='#191410'; ctx.fill();
-  ctx.strokeStyle='#0e0b08'; ctx.stroke();
-  const lit = G.mode==='win' ? Math.min(1,G.endT/1.6) : 0;
-  if(lit>0){
-    const ig=ctx.createRadialGradient(0,-29,2,0,-29,18);
-    ig.addColorStop(0,`rgba(255,210,120,${0.95*lit})`);
-    ig.addColorStop(1,'rgba(255,150,60,0)');
-    ctx.fillStyle=ig; rr(ctx,-14,-46,28,34,6); ctx.fill();
-  }
-  ctx.restore();
-}
-
-function drawWarmGlow(cam){
-  const lx=G.px+15-cam, ly=G.py-26;
-  const eff=G.eff;
-  const R=(G.blindT>0?55:70+eff*340)*0.8;
-  ctx.save(); ctx.globalCompositeOperation='lighter';
-  const g=ctx.createRadialGradient(lx,ly,0,lx,ly,R);
-  g.addColorStop(0,`rgba(255,170,80,${0.28*eff+0.05})`);
-  g.addColorStop(0.55,`rgba(255,140,60,${0.12*eff})`);
-  g.addColorStop(1,'rgba(255,120,40,0)');
-  ctx.fillStyle=g; ctx.beginPath(); ctx.arc(lx,ly,R,0,7); ctx.fill();
-  ctx.restore();
-  // 通关时的藏书灯光辉
-  if(G.mode==='win'){
-    const ex=ENDX+90-cam, ey=beamTop-29;
-    const k=Math.min(1,G.endT/1.6);
-    ctx.save(); ctx.globalCompositeOperation='lighter';
-    const g2=ctx.createRadialGradient(ex,ey,10,ex,ey,220+G.endT*260);
-    g2.addColorStop(0,`rgba(255,190,100,${0.5*k})`);
-    g2.addColorStop(1,'rgba(255,160,70,0)');
-    ctx.fillStyle=g2; ctx.beginPath(); ctx.arc(ex,ey,220+G.endT*260,0,7); ctx.fill();
-    ctx.restore();
-  }
-}
-
-function drawDarkness(cam){
-  const lx=G.px+15-cam, ly=G.py-26;
-  const eff=G.eff;
-  const R = G.blindT>0 ? 55+Math.sin(G.time*17)*6 : 70+eff*340;
-  dctx.setTransform(1,0,0,1,0,0);
-  dctx.globalCompositeOperation='source-over';
+function buildDark(){
   dctx.clearRect(0,0,W,H);
-  dctx.fillStyle='rgba(3,5,12,0.90)';
+  dctx.fillStyle='rgba(8,8,13,.93)';
   dctx.fillRect(0,0,W,H);
   dctx.globalCompositeOperation='destination-out';
-  const g=dctx.createRadialGradient(lx,ly,R*0.1,lx,ly,R);
+  // 远处窗棂微光
+  softGlow(dctx,W*.72+Math.sin(G.t*.13)*20,H*.3,52,.16);
+  softGlow(dctx,W*.16+Math.cos(G.t*.11)*16,H*.24,44,.13);
+  // 主灯光圈：半径随亮度，边缘正弦抖动
+  const R=95+G.light*250+G.pulseGlow*170;
+  const g=dctx.createRadialGradient(lampX,lampY,R*.08,lampX,lampY,R);
   g.addColorStop(0,'rgba(0,0,0,1)');
-  g.addColorStop(0.55,'rgba(0,0,0,0.92)');
+  g.addColorStop(.55,'rgba(0,0,0,.78)');
   g.addColorStop(1,'rgba(0,0,0,0)');
   dctx.fillStyle=g;
-  dctx.beginPath(); dctx.arc(lx,ly,R,0,7); dctx.fill();
+  dctx.beginPath();
+  const N=22;
+  for(let i=0;i<=N;i++){
+    const a=i/N*6.283;
+    const rr=R*(1+.05*Math.sin(a*3+G.t*6.3)+.035*Math.sin(a*7-G.t*4.1));
+    const px=lampX+Math.cos(a)*rr,py=lampY+Math.sin(a)*rr;
+    i?dctx.lineTo(px,py):dctx.moveTo(px,py);
+  }
+  dctx.fill();
+  if(G.pulseGlow>0)softGlow(dctx,lampX,lampY,R*2.4,G.pulseGlow*.55); // 脉冲闪瞬
+  dctx.globalCompositeOperation='source-over';
   ctx.drawImage(dcv,0,0,W,H);
 }
-
-function drawAmbientMoon(t){
-  // 夜灯之外仍存一缕清冷天光（不受灯幕影响）
-  ctx.save();
-  const wx=W*0.74, wy=H*0.16;
-  const g=ctx.createRadialGradient(wx,wy,10,wx,wy,200);
-  g.addColorStop(0,'rgba(140,160,200,0.10)'); g.addColorStop(1,'rgba(140,160,200,0)');
-  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
-  ctx.restore();
-}
-
-function drawWindStreaks(cam,t){
-  if(G.gustT<=0) return;
-  const k=Math.sin(Math.PI*clamp(G.gustT/2.6,0,1));
-  ctx.strokeStyle=`rgba(190,200,220,${0.12*k})`;
-  ctx.lineWidth=1.5;
-  for(let i=0;i<10;i++){
-    const yy=hash(i*3.3)*H*0.75;
-    const off=(t*300*G.windDir+i*130)% (W+200)-100;
-    const xx=G.windDir>0? off : W-off;
-    ctx.beginPath(); ctx.moveTo(xx,yy); ctx.lineTo(xx-70*G.windDir,yy+3); ctx.stroke();
+function drawMoth(m){
+  const dl=Math.hypot(m.x-lampX,m.y-lampY);
+  const a=clamp(.45+.55*(1-dl/(W*.6)),.3,1); // 暗处仍隐约可见
+  ctx.save();ctx.translate(m.x,m.y);ctx.globalAlpha=a;
+  const w=Math.sin(m.t*m.f)*.8+.25;
+  ctx.fillStyle='#141419';
+  for(const s of[-1,1]){ // 对称三角翅对，扑动
+    ctx.beginPath();
+    ctx.moveTo(0,0);
+    ctx.lineTo(s*m.sz*1.7,-m.sz*.9*w-2);
+    ctx.lineTo(s*m.sz*.85,m.sz*.2);
+    ctx.closePath();ctx.fill();
+  }
+  ctx.beginPath();ctx.ellipse(0,0,m.sz*.34,m.sz*.6,0,0,6.283);ctx.fill();
+  ctx.restore();ctx.globalAlpha=1;
+  if(dl<90){ // 围拢时形成墨雾
+    softGlow(ctx,m.x,m.y,36,(1-dl/90)*.28);
   }
 }
-
-function drawGrainVignette(){
-  if(grainPat){
-    ctx.save(); ctx.globalAlpha=0.05;
-    ctx.translate((Math.random()*80)|0,(Math.random()*80)|0);
-    ctx.fillStyle=grainPat; ctx.fillRect(-100,-100,W+200,H+200);
-    ctx.restore();
+function drawParts(){
+  for(const p of parts){
+    const k=p.age/p.life;
+    if(p.tp==='ash'){ctx.fillStyle=`rgba(${Math.round(255-200*k)},${Math.round(140-100*k)},${Math.round(70-50*k)},${1-k})`;ctx.fillRect(p.x,p.y,p.sz,p.sz);}
+    else if(p.tp==='ink'){ctx.fillStyle=`rgba(12,12,18,${1-k})`;ctx.beginPath();ctx.arc(p.x,p.y,p.sz,0,6.283);ctx.fill();}
+    else if(p.tp==='spark'){ctx.fillStyle=`rgba(255,207,122,${1-k})`;ctx.fillRect(p.x,p.y,p.sz,p.sz);}
+    else if(p.tp==='fire'){ctx.fillStyle=`rgba(${255-60*k},${123-80*k},${51-30*k},${1-k})`;ctx.beginPath();ctx.arc(p.x,p.y,p.sz*(1-k*.5),0,6.283);ctx.fill();}
   }
-  const v=ctx.createRadialGradient(W/2,H/2,H*0.35,W/2,H/2,H*0.85);
-  v.addColorStop(0,'rgba(0,0,0,0)'); v.addColorStop(1,'rgba(0,0,5,0.5)');
-  ctx.fillStyle=v; ctx.fillRect(0,0,W,H);
 }
-
-/* ---------------- HUD / 界面 ---------------- */
-function drawHUD(){
-  ctx.textBaseline='alphabetic';
-  // 灯焰 LAMP
-  const bx=18,by=20,bw=180,bh=12;
-  ctx.fillStyle='rgba(255,255,255,0.85)'; ctx.font=font(13,600);
-  ctx.fillText('灯焰 LAMP',bx,by-4);
-  ctx.fillStyle='rgba(20,24,36,0.8)'; ctx.fillRect(bx,by,bw,bh);
-  const g=ctx.createLinearGradient(bx,0,bx+bw,0);
-  g.addColorStop(0,'#5a2c10'); g.addColorStop(0.6,'#c96a20'); g.addColorStop(1,'#ffcf7a');
-  ctx.fillStyle=g; ctx.fillRect(bx,by,bw*G.eff,bh);
-  ctx.strokeStyle='rgba(230,230,220,0.55)'; ctx.lineWidth=1; ctx.strokeRect(bx+0.5,by+0.5,bw,bh);
-  // 目标档位刻度
-  ctx.fillStyle='rgba(255,240,210,0.9)';
-  ctx.fillRect(bx+bw*G.lampT-1,by-3,2,bh+6);
-  ctx.fillStyle='rgba(255,255,255,0.6)'; ctx.font=font(11);
-  ctx.fillText(Math.round(G.eff*100)+'%',bx+bw+8,by+bh-2);
-  // 屏息 HOLD BREATH
-  const cy=by+bh+26;
-  ctx.fillStyle='rgba(255,255,255,0.85)'; ctx.font=font(13,600);
-  ctx.fillText('屏息 HOLD BREATH [Shift]',bx,cy-4);
-  if(G.breathT>0){
-    ctx.fillStyle='#7ea0c9'; ctx.fillRect(bx,cy,bw*(G.breathT/1.5),8);
-    ctx.fillStyle='#a9c4e2'; ctx.font=font(11); ctx.fillText('屏息中 HOLDING…',bx+bw+8,cy+8);
-  } else if(G.breathCd>0){
-    ctx.fillStyle='rgba(90,100,120,0.8)'; ctx.fillRect(bx,cy,bw*(1-G.breathCd/8),8);
-    ctx.fillStyle='rgba(200,205,215,0.7)'; ctx.font=font(11);
-    ctx.fillText('冷却 '+G.breathCd.toFixed(1)+'s',bx+bw+8,cy+8);
-  } else {
-    ctx.fillStyle='#e8b64c'; ctx.font=font(11,600); ctx.fillText('就绪 READY',bx,cy+8);
-  }
-  // 失明警告
-  if(G.blindT>0 && Math.sin(G.time*14)>0){
-    ctx.fillStyle='#d95040'; ctx.font=font(15,700);
-    ctx.fillText('灯芯被扑灭！BLINDED',bx,cy+30);
-  }
-  // 右上：分数/里程/速度
-  ctx.textAlign='right'; ctx.font=font(15,600);
-  ctx.fillStyle='rgba(255,235,200,0.95)';
-  ctx.fillText('分 SCORE  '+Math.floor(G.rawScore),W-18,26);
-  ctx.fillStyle='rgba(210,215,230,0.85)'; ctx.font=font(13);
-  ctx.fillText('里程 '+Math.floor(G.px/55)+' 米',W-18,46);
-  ctx.fillText('速度 '+Math.round(baseSpeed()*(G.slowT>0?0.55:1)),W-18,64);
-  ctx.fillText('暗行 SHADOW '+Math.floor((G.darkT/Math.max(G.t,1))*100)+'%',W-18,82);
-  const st=stageIdx()+1;
-  ctx.fillStyle='rgba(232,182,76,0.9)';
-  ctx.fillText('第'+st+'段 / 共'+STAGE_N+'段',W-18,104);
-  ctx.fillStyle='rgba(150,155,170,0.7)'; ctx.font=font(11);
-  ctx.fillText('P 暂停 · M 音效'+(sfx.muted?'关 OFF':'开 ON')+' · R 重开',W-18,H-14);
-  ctx.textAlign='left';
-}
-
-function drawBanner(){
-  if(!G.banner) return;
-  const b=G.banner, a=Math.min(1,Math.min(b.t,(b.dur-b.t))*2);
-  ctx.save(); ctx.globalAlpha=clamp(a,0,1); ctx.textAlign='center';
-  ctx.fillStyle='rgba(232,182,76,0.95)'; ctx.font=font(20,600);
-  ctx.fillText(b.txt, W/2, H*0.2);
-  ctx.restore(); ctx.textAlign='left';
-}
-
-function drawTitle(){
-  ctx.fillStyle='rgba(4,6,12,0.55)'; ctx.fillRect(0,0,W,H);
-  ctx.textAlign='center';
-  ctx.fillStyle='#f2e3c2'; ctx.font=font(Math.min(64,W*0.08),700);
-  ctx.fillText('墨蛾引灯', W/2, H*0.3);
-  ctx.fillStyle='rgba(232,182,76,0.9)'; ctx.font=font(17);
-  ctx.fillText('INK MOTH LANTERN · 墨蛾提灯夜行', W/2, H*0.3+34);
-  ctx.fillStyle='rgba(200,205,220,0.85)'; ctx.font=font(14);
-  const lines=[
-    '光引蛾，亦焚页。在明暗之间走完这段夜路。',
-    '',
-    '← → / A D  移动站位 MOVE        ↑ ↓  调光 DIM（按住空格亦可压暗）',
-    'Shift  屏息驱蛾 HOLD BREATH        P 暂停 · M 静音 · R 重开',
-    '开灯看路，亦引来蛾群、烧穿书页；闭灯潜行，却看不清断梁。'
-  ];
-  lines.forEach((l,i)=>ctx.fillText(l, W/2, H*0.44+i*24));
-  // 历史最佳
-  let best={};
-  try{ best=JSON.parse(localStorage.getItem('iml_best')||'{}'); }catch(e){}
-  ctx.fillStyle='rgba(232,182,76,0.85)'; ctx.font=font(14,600);
-  const winTxt = best.winT? ('最快通关 '+best.winT+'s') : '尚未通关';
-  ctx.fillText('历史最佳 BEST — 分 '+(best.score||0)+' · 里程 '+(best.dist||0)+' 米 · '+winTxt, W/2, H*0.66+60);
-  if(Math.sin(G.time*3)>-0.3){
-    ctx.fillStyle='#f2e3c2'; ctx.font=font(18,700);
-    ctx.fillText('按 Enter / 空格 开始 · PRESS ENTER', W/2, H*0.78);
-  }
-  ctx.textAlign='left';
-}
-
-function drawPauseOverlay(){
-  ctx.fillStyle='rgba(4,6,12,0.6)'; ctx.fillRect(0,0,W,H);
-  ctx.textAlign='center';
-  ctx.fillStyle='#f2e3c2'; ctx.font=font(34,700);
-  ctx.fillText('暂停 PAUSED', W/2, H/2-8);
-  ctx.fillStyle='rgba(200,205,220,0.8)'; ctx.font=font(14);
-  ctx.fillText('按 P 继续 · RESUME', W/2, H/2+26);
-  ctx.textAlign='left';
-}
-
-function drawEndPanel(){
-  const s=G.endStats;
-  const a=Math.min(1,G.endT*1.4);
-  ctx.fillStyle=`rgba(4,6,12,${0.68*a})`; ctx.fillRect(0,0,W,H);
-  ctx.save(); ctx.globalAlpha=a; ctx.textAlign='center';
-  ctx.fillStyle = s.win? '#ffcf7a' : '#d95040';
-  ctx.font=font(34,700);
-  ctx.fillText(s.win?'夜路已尽 · 藏书灯已点亮':'灯落夜暗', W/2, H*0.3);
-  ctx.fillStyle='rgba(200,205,220,0.85)'; ctx.font=font(14);
-  ctx.fillText(s.win?'THE LAMP AT THE END IS LIT':'THE LIGHT GOES OUT', W/2, H*0.3+26);
-  if(!s.win){ ctx.fillText(FALL_CAUSE[s.fallCause]||'', W/2, H*0.3+48); }
-  ctx.fillStyle='#f2e3c2'; ctx.font=font(22,600);
-  ctx.fillText('得分 SCORE  '+s.score, W/2, H*0.44);
-  ctx.fillStyle='rgba(200,205,220,0.8)'; ctx.font=font(13);
-  ctx.fillText('原始 '+s.raw+' × 暗行系数 '+s.mult.toFixed(2)+'（低亮度时段 '+Math.round(s.darkRatio*100)+'%）', W/2, H*0.44+24);
-  ctx.fillText('残卷 ×'+s.scrollsN+' · 金蛾 ×'+s.goldN+' · 里程 '+s.dist+' 米 · 用时 '+s.time+'s', W/2, H*0.44+46);
-  ctx.fillStyle='rgba(232,182,76,0.9)';
-  const b=s.prev, winTxt=s.win?('最快通关 '+((b.winT&&b.winT<s.time)?b.winT:s.time)+'s'):(b.winT?('最快通关 '+b.winT+'s'):'尚未通关');
-  ctx.fillText('历史最佳 — 分 '+Math.max(b.score||0,s.score)+' · 里程 '+Math.max(b.dist||0,s.dist)+' 米 · '+winTxt, W/2, H*0.44+74);
-  if(s.newBest && Math.sin(G.time*4)>-0.2){
-    ctx.fillStyle='#e8b64c'; ctx.font=font(17,700);
-    ctx.fillText('★ 新纪录 NEW BEST ★', W/2, H*0.44+104);
-  }
-  if(Math.sin(G.time*3)>-0.3){
-    ctx.fillStyle='#f2e3c2'; ctx.font=font(18,700);
-    ctx.fillText('按 R '+(s.win?'再走一程':'重来')+' · RESTART', W/2, H*0.82);
-  }
-  ctx.restore(); ctx.textAlign='left';
-}
-
-/* ---------------- 输入 ---------------- */
-function handleKey(e,down){
-  const k=e.key;
-  if(down && ['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(k)) e.preventDefault();
-  keys[k]=down;
-  if(k.length===1) keys[k.toLowerCase()]=down;
-  if(!down) return;
-  if(k==='m'||k==='M'){ if(!e.repeat) sfx.setMute(!sfx.muted); return; }
-  if(G.mode==='title'){
-    if(k==='Enter'||k===' '){ startGame(); }
-    return;
-  }
-  if(k==='r'||k==='R'){ if(!e.repeat) startGame(); return; }
-  if(G.mode!=='play') return;
-  if(k==='p'||k==='P'){ if(!e.repeat) G.paused=!G.paused; return; }
-  if(k==='Shift' && !e.repeat && G.paused===false){
-    if(G.breathCd<=0 && G.breathT<=0){
-      G.breathT=1.5; G.breathCd=8;
-      scatterMoths(); sfx.breath();
-      for(let i=0;i<8;i++) spawnPart(G.px+15,G.py-26,'ash',(Math.random()-0.5)*120,(Math.random()-0.5)*80);
+function drawOverlay(){
+  // 影障余辉：脉冲或极高亮度下在黑暗中浮现轮廓
+  const wx=G.mileage*PX;
+  for(const o of obstacles){
+    if(o.type!=='shadow')continue;
+    const x0=s2x(o.x0),x1=s2x(o.x1);
+    if(x1<0||x0>W)continue;
+    const a=G.pulseGlow*.8+(G.light>.75?(G.light-.75)*1.6:0);
+    if(a>.03){
+      ctx.strokeStyle=`rgba(150,162,196,${a*.7})`;ctx.lineWidth=2;
+      ctx.strokeRect(x0,beamY-24,x1-x0,24);
+      ctx.fillStyle=`rgba(150,162,196,${a*.16})`;
+      ctx.fillRect(x0,beamY-24,x1-x0,24);
     }
   }
+  for(const m of moths)drawMoth(m);
+  drawParts();
+  // 脉冲波纹
+  if(G.pulseGlow>0){
+    ctx.strokeStyle=`rgba(255,233,176,${G.pulseGlow*.7})`;ctx.lineWidth=3;
+    ctx.beginPath();ctx.arc(lampX,lampY,(1-G.pulseGlow)*300+40,0,6.283);ctx.stroke();
+  }
+  // 浮字
+  for(const f of floaters){
+    ctx.globalAlpha=clamp(1.4-f.age,0,1);
+    ctx.fillStyle=f.col;ctx.font=`600 15px ${SERIF}`;ctx.textAlign='center';
+    ctx.fillText(f.txt,f.x,f.y);ctx.globalAlpha=1;
+  }
+  // 死亡特效
+  if(G.state==='dying'){
+    const k=1-G.deathT/1.5;
+    if(G.deathCause==='fire'){
+      const g=ctx.createRadialGradient(W/2,H/2,H*.2,W/2,H/2,H*.8);
+      g.addColorStop(0,`rgba(180,40,10,${k*.35})`);g.addColorStop(1,`rgba(90,10,5,${k*.8})`);
+      ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+    }else if(G.deathCause==='moths'){
+      softGlow(ctx,lampX,lampY,H*(0.3+k*1.2),k*.95);
+    }
+  }
+  if(G.state==='over'&&G.deathCause==='fire'){
+    ctx.fillStyle='rgba(120,20,8,.4)';ctx.fillRect(0,0,W,H);
+  }
 }
-window.addEventListener('keydown', e=>{ sfx.init(); sfx.resume(); handleKey(e,true); });
-window.addEventListener('keyup', e=>handleKey(e,false));
-window.addEventListener('pointerdown', ()=>{ sfx.init(); sfx.resume(); });
+function drawHUD(){
+  ctx.textAlign='left';ctx.textBaseline='alphabetic';
+  // 左上：里程 / 分数 / 连击
+  ctx.fillStyle='#e8dfc8';
+  ctx.font=`700 26px ${SERIF}`;
+  ctx.fillText(Math.floor(G.mileage)+' 米',20,40);
+  ctx.font=`500 16px ${SERIF}`;ctx.fillStyle='#c9bfa5';
+  ctx.fillText('分 '+Math.floor(G.score),20,66);
+  if(G.combo>=2){
+    ctx.fillStyle='#e8c877';ctx.font=`700 17px ${SERIF}`;
+    ctx.fillText('连击 ×'+G.mult+'  ('+G.combo+')',20,90);
+    ctx.fillStyle='rgba(232,200,119,.5)';
+    ctx.fillRect(20,96,70*clamp(G.comboT/2.5,0,1),3);
+  }
+  // 右上：程名 + 静音标记
+  ctx.textAlign='right';
+  ctx.fillStyle='#c9bfa5';ctx.font=`500 16px ${SERIF}`;
+  ctx.fillText(STAGE_NAMES[G.stage],W-20,36);
+  if(AU.muted){ctx.fillStyle='#8a8068';ctx.fillText('音 · 止  [M]',W-20,58);}
+  // 左下：焚页 / 墨蚀
+  const bar=(x,y,w,h,v,col,label)=>{
+    ctx.fillStyle='rgba(20,18,24,.75)';ctx.fillRect(x,y,w,h);
+    ctx.fillStyle=col;ctx.fillRect(x,y,w*clamp(v,0,1),h);
+    ctx.strokeStyle='rgba(200,190,160,.4)';ctx.lineWidth=1;ctx.strokeRect(x+.5,y+.5,w-1,h-1);
+    ctx.fillStyle='#d8cfb4';ctx.font=`500 12px ${SERIF}`;ctx.textAlign='left';
+    ctx.fillText(label,x,y-5);
+  };
+  bar(20,H-30,170,9,G.burn/100,G.burn>70?'#e0532b':'#b8863f','焚页');
+  bar(20,H-58,170,9,G.encircle/100,'#3a3a52','墨蚀');
+  // 右下：灯焰 + 脉冲冷却
+  ctx.textAlign='right';
+  ctx.fillStyle='#d8cfb4';ctx.font=`500 12px ${SERIF}`;
+  ctx.fillText('灯焰  [K 亮 / J 暗]',W-88,H-34);
+  ctx.fillStyle='rgba(20,18,24,.75)';ctx.fillRect(W-210,H-30,122,9);
+  ctx.fillStyle=`rgba(${Math.round(200+G.light*55)},${Math.round(140+G.light*60)},60,1)`;
+  ctx.fillRect(W-210,H-30,122*G.light,9);
+  ctx.strokeStyle='rgba(200,190,160,.4)';ctx.strokeRect(W-209.5,H-29.5,121,8);
+  // 脉冲冷却环
+  const cx=W-40,cy=H-40,r=17;
+  const ready=G.pulseCd<=0;
+  ctx.strokeStyle=ready?`rgba(232,200,119,${.6+.3*Math.sin(G.t*4)})`:'rgba(120,114,96,.5)';
+  ctx.lineWidth=3;
+  ctx.beginPath();ctx.arc(cx,cy,r,-1.57,-1.57+6.283*(1-G.pulseCd/5),false);ctx.stroke();
+  ctx.strokeStyle='rgba(120,114,96,.3)';ctx.lineWidth=1;
+  ctx.beginPath();ctx.arc(cx,cy,r,0,6.283);ctx.stroke();
+  ctx.fillStyle=ready?'#e8c877':'#8a8068';
+  ctx.font=`600 14px ${SERIF}`;ctx.textAlign='center';
+  ctx.fillText('冲',cx,cy+5);
+  // 教学提示（第一程前段轮播）
+  if(G.stage===0&&G.playT<15&&G.state==='play'){
+    const tips=['按住 K 调亮灯火 · 按住 J 压暗藏身','空格跳跃（长按更高） · S 俯身穿梁','J 与 K 快速连按 · 释放灯焰脉冲'];
+    const idx=Math.floor(G.playT/5)%3,k=G.playT%5;
+    ctx.globalAlpha=clamp(Math.min(k,5-k)*1.4,0,.9);
+    ctx.fillStyle='#e8dfc8';ctx.font=`500 17px ${SERIF}`;
+    ctx.fillText(tips[idx],W/2,H*.2);
+    ctx.globalAlpha=1;
+  }
+  // 程名 toast
+  if(G.toastT>0){
+    ctx.globalAlpha=clamp(G.toastT,0,1)*.92;
+    ctx.fillStyle='#efe6cc';ctx.font=`700 30px ${SERIF}`;ctx.textAlign='center';
+    ctx.fillText(G.toast,W/2,H*.32);
+    ctx.globalAlpha=1;
+  }
+}
+function drawChimeFx(){
+  if(G.state!=='chime')return;
+  const k=Math.sin(clamp(1-G.chimeT/3.6,0,1)*Math.PI);
+  ctx.fillStyle=`rgba(255,214,140,${k*.12})`;ctx.fillRect(0,0,W,H);
+  ctx.fillStyle=`rgba(255,235,190,${k*.9})`;
+  ctx.font=`700 40px ${SERIF}`;ctx.textAlign='center';
+  ctx.fillText('晨 钟',W/2,H*.4);
+  ctx.font=`500 17px ${SERIF}`;
+  ctx.fillStyle=`rgba(240,228,196,${k*.85})`;
+  ctx.fillText('灯油已续 · 焚页已平 · 且行且惜',W/2,H*.44);
+}
+function drawPaused(){
+  if(!G.paused)return;
+  ctx.fillStyle='rgba(8,8,12,.62)';ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='#e8dfc8';ctx.font=`700 52px ${SERIF}`;ctx.textAlign='center';
+  ctx.fillText('歇',W/2,H*.46);
+  ctx.font=`500 15px ${SERIF}`;ctx.fillStyle='#b0a689';
+  ctx.fillText('按 P 继续 · R 重开 · M 静音',W/2,H*.52);
+}
+function drawTitle(){
+  // 演示：中央一盏孤灯与环飞的墨蛾
+  const lx=W/2,ly=H*.4;
+  lampX=lx;lampY=ly;
+  ctx.fillStyle=paperPat;ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='#1b1613';ctx.fillRect(0,beamY,W,26);
+  ctx.fillStyle='rgba(120,96,66,.4)';ctx.fillRect(0,beamY,W,3);
+  buildDark();
+  ctx.globalCompositeOperation='lighter';
+  softGlow(ctx,lx,ly,180+Math.sin(G.t*2)*8,.1);
+  ctx.globalCompositeOperation='source-over';
+  drawFlame(lx,ly-2,4.5,G.t);
+  ctx.fillStyle='#c99a4c';ctx.beginPath();ctx.ellipse(lx,ly+12,7,9,0,0,6.283);ctx.fill();
+  ctx.strokeStyle='#5a4526';ctx.stroke();
+  for(let i=0;i<4;i++){ // 演示蛾
+    const a=G.t*(.7+i*.22)+i*2.1,r=46+i*20;
+    drawMoth({x:lx+Math.cos(a)*r,y:ly+Math.sin(a*1.4)*r*.7,t:G.t+i*3,sz:4+i*.5,f:6+i});
+  }
+  // 标题与说明
+  ctx.fillStyle='#f0e7cf';ctx.textAlign='center';
+  ctx.font=`700 ${Math.min(56,W*.09)}px ${SERIF}`;
+  ctx.fillText('墨 蛾 引 灯',W/2,H*.18);
+  ctx.font=`500 15px ${SERIF}`;ctx.fillStyle='#c2b796';
+  ctx.fillText('光会引来墨蛾，也会烧掉书页 —— 在光与暗之间走一条越走越快的平衡木',W/2,H*.22);
+  ctx.font=`500 14px ${SERIF}`;ctx.fillStyle='#a89d80';
+  const lines=[
+    '←/→ 或 A/D 微移      空格/↑ 跳跃（长按更高）      ↓/S 俯身',
+    '按住 J / 鼠标左键 —— 压暗灯焰（蛾散 · 焚页消退 · 视野收窄）',
+    '按住 K / 鼠标右键 —— 调亮灯焰（照清前路 · 烧蛾 · 焚页上升）',
+    'J 与 K 快速连按 —— 灯焰脉冲，震散蛾群，照亮影障',
+    'P 暂停 · M 静音 · R 重开'
+  ];
+  lines.forEach((s,i)=>ctx.fillText(s,W/2,H*.55+i*24));
+  // 院史留名
+  ctx.fillStyle='#e8c877';ctx.font=`700 16px ${SERIF}`;
+  ctx.fillText('—— 院 史 留 名 ——',W/2,H*.72);
+  ctx.fillStyle='#c9bfa5';ctx.font=`500 15px ${SERIF}`;
+  ctx.fillText(`最远 ${rec.dist} 米 · 最高 ${rec.score} 分 · 最高连击 ${rec.combo}`,W/2,H*.75);
+  ctx.fillStyle=`rgba(240,231,207,${.55+.4*Math.sin(G.t*2.4)})`;
+  ctx.font=`600 19px ${SERIF}`;
+  ctx.fillText('点 灯 起 行 —— 按任意键 / 点击',W/2,H*.83);
+}
+function drawOver(){
+  ctx.fillStyle='rgba(8,8,12,.78)';ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';
+  ctx.fillStyle='#e0532b';ctx.font=`700 30px ${SERIF}`;
+  ctx.fillText(DEATH_TXT[G.deathCause]||'行止于此',W/2,H*.3);
+  ctx.fillStyle='#e8dfc8';ctx.font=`700 24px ${SERIF}`;
+  ctx.fillText(`${Math.floor(G.mileage)} 米 · ${Math.floor(G.score)} 分`,W/2,H*.4);
+  ctx.fillStyle='#c9bfa5';ctx.font=`500 16px ${SERIF}`;
+  ctx.fillText(`最高连击 ×${G.maxCombo}`,W/2,H*.45);
+  ctx.fillStyle='#e8c877';ctx.font=`700 16px ${SERIF}`;
+  ctx.fillText('—— 院 史 留 名 ——',W/2,H*.55);
+  const rows=[
+    ['最远里程',rec.dist+' 米',G.newRec&&G.newRec.dist],
+    ['最高分数',Math.floor(rec.score)+'',G.newRec&&G.newRec.score],
+    ['最高连击','×'+rec.combo,G.newRec&&G.newRec.combo]
+  ];
+  rows.forEach((r,i)=>{
+    const y=H*.6+i*26;
+    ctx.fillStyle='#c9bfa5';ctx.font=`500 15px ${SERIF}`;
+    ctx.textAlign='right';ctx.fillText(r[0],W/2-20,y);
+    ctx.textAlign='left';ctx.fillText(r[1],W/2+20,y);
+    if(r[2]){ctx.fillStyle='#e8c877';ctx.font=`700 13px ${SERIF}`;ctx.fillText('新',W/2+95,y);}
+    ctx.textAlign='center';
+  });
+  ctx.fillStyle=`rgba(240,231,207,${.55+.4*Math.sin(G.t*2.4)})`;
+  ctx.font=`600 18px ${SERIF}`;
+  ctx.fillText('按 R 或点击 —— 再燃一盏',W/2,H*.78);
+}
+function draw(){
+  if(G.state==='title'){drawTitle();return;}
+  ctx.save();
+  if(G.shakeT>0)ctx.translate(rand(-1,1)*G.shakeT*14,rand(-1,1)*G.shakeT*14);
+  drawBg();
+  drawBeam();
+  drawObstacles();
+  drawPlayer();
+  // 灯焰暖光（叠色）
+  ctx.globalCompositeOperation='lighter';
+  softGlow(ctx,lampX,lampY,(95+G.light*250)*.85,.06+G.light*.13);
+  ctx.globalCompositeOperation='source-over';
+  buildDark();       // 暗罩 + 灯光擦除
+  drawOverlay();     // 影障余辉 / 蛾 / 粒子 / 死亡特效
+  ctx.restore();
+  drawChimeFx();
+  drawHUD();
+  if(G.state==='over')drawOver();
+  drawPaused();
+}
 
-/* ---------------- 主循环（delta-time，帧率无关） ---------------- */
-let last=performance.now();
-function frame(now){
-  let dt=(now-last)/1000; last=now;
-  dt=Math.min(dt,0.05);
-  update(dt);
-  render();
-  requestAnimationFrame(frame);
+/* ---------- 事件绑定 ---------- */
+function togglePause(){
+  if(G.state!=='play'&&G.state!=='chime')return;
+  G.paused=!G.paused;
 }
-resize();
-resetGame();
-requestAnimationFrame(frame);
+function toggleMute(){AU.init();AU.setMute(!AU.muted);toast(AU.muted?'音 · 止':'音 · 启');}
+addEventListener('keydown',e=>{
+  const c=e.code;
+  if(['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(c))e.preventDefault();
+  pressAny();
+  if(c==='KeyM'){toggleMute();return;}
+  if(c==='KeyP'){togglePause();return;}
+  if(G.state==='title'){if(!e.repeat)startGame();return;}
+  if(G.state==='over'&&(c==='KeyR'||c==='Space'||c==='Enter')){startGame();return;}
+  if(c==='KeyR'){startGame();return;}
+  if(e.repeat)return;
+  switch(c){
+    case 'Space':case 'ArrowUp':IN.jump=true;break;
+    case 'ArrowDown':case 'KeyS':
+      if(!IN.duck&&P.onGround)AU.duck();
+      IN.duck=true;break;
+    case 'ArrowLeft':case 'KeyA':IN.left=true;break;
+    case 'ArrowRight':case 'KeyD':IN.right=true;break;
+    case 'KeyJ':IN.kDim=true;G.dimT=G.t;break;  // 按下沿记录，用于脉冲连按判定
+    case 'KeyK':IN.kBright=true;G.brightT=G.t;break;
+  }
+});
+addEventListener('keyup',e=>{
+  switch(e.code){
+    case 'Space':case 'ArrowUp':IN.jump=false;break;
+    case 'ArrowDown':case 'KeyS':IN.duck=false;break;
+    case 'ArrowLeft':case 'KeyA':IN.left=false;break;
+    case 'ArrowRight':case 'KeyD':IN.right=false;break;
+    case 'KeyJ':IN.kDim=false;break;
+    case 'KeyK':IN.kBright=false;break;
+  }
+});
+cv.addEventListener('mousedown',e=>{
+  e.preventDefault();pressAny();
+  if(G.state==='title'){startGame();return;}
+  if(G.state==='over'){startGame();return;}
+  if(e.button===0){IN.mDim=true;G.dimT=G.t;}
+  if(e.button===2){IN.mBright=true;G.brightT=G.t;}
+});
+addEventListener('mouseup',e=>{
+  if(e.button===0)IN.mDim=false;
+  if(e.button===2)IN.mBright=false;
+});
+cv.addEventListener('contextmenu',e=>e.preventDefault());
+
+/* ---------- 主循环（delta-time，帧率无关） ---------- */
+startGame();G.state='title'; // 以演示场景进入标题
+let last=performance.now();
+function loop(now){
+  const dt=Math.min(.033,(now-last)/1000);last=now;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
 </script>
 </body>
 </html>
+

@@ -2,1145 +2,1014 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<title>霜港守夜</title>
+<title>守夜灯塔 · 暴风雪之夜</title>
 <style>
-  html,body{margin:0;padding:0;background:#060a12;height:100%;overflow:hidden;}
-  #cv{display:block;margin:0 auto;cursor:none;}
+  html,body{margin:0;padding:0;height:100%;background:#04070d;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center}
+  canvas{background:#04070d;box-shadow:0 0 60px rgba(20,40,70,.45)}
 </style>
 </head>
 <body>
 <canvas id="cv" width="1280" height="720"></canvas>
 <script>
-"use strict";
-/* ============================================================
-   霜港守夜 —— 单文件实现
-   核心：灯塔热量循环 / 融雪改道 / 寒潮递增 / Boss 战
-   ============================================================ */
-const cv = document.getElementById('cv');
-const ctx = cv.getContext('2d');
-const W = 1280, H = 720;
-const GROUND_Y = 256;           // 雪地起始 Y（以上是夜空与小镇剪影）
-const CELL = 32;                // 地形格尺寸
-const COLS = Math.ceil(W / CELL);
-const ROWS_TOP = Math.floor(GROUND_Y / CELL);   // 地形从这一行开始
-const LH = { x: 640, y: 430, r: 46 };           // 灯塔位置
-const TAU = Math.PI * 2;
+'use strict';
+/* ================= 基础工具 ================= */
+const TAU=Math.PI*2;
+const clamp=(v,a,b)=>v<a?a:v>b?b:v;
+const lerp=(a,b,t)=>a+(b-a)*t;
+const rand=(a,b)=>a+Math.random()*(b-a);
+const angDiff=(a,b)=>{let d=(a-b)%TAU;if(d>Math.PI)d-=TAU;if(d<-Math.PI)d+=TAU;return d;};
+const mix3=(c1,c2,t)=>[c1[0]+(c2[0]-c1[0])*t,c1[1]+(c2[1]-c1[1])*t,c1[2]+(c2[2]-c1[2])*t];
+const rgba=(c,a)=>`rgba(${c[0]|0},${c[1]|0},${c[2]|0},${a})`;
+const fmt=n=>n.toLocaleString('en-US');
 
-/* ---------------- 全局游戏状态 ---------------- */
-const G = {
-  state: 'title',        // title | wavebreak | wave | victory | defeat | paused
-  prevState: 'title',
-  wave: 0, maxWave: 8,
-  score: 0, bestScore: 0, bestWave: 0,
-  waveTimer: 0,          // 波间倒计时
-  earlyCalled: false,    // 本波是否提前召唤
-  waveContact: false,    // 本波灯塔是否被接触
-  breakTimer: 0,         // 敌人出场排队计时
-  spawnQueue: [],        // 待生成敌人
-  heat: 100, heatMax: 100,
-  overcold: false,
-  freeze: 0, freezeMax: 100,   // 寒雾冻结值，满则败
-  siege: 0,              // 围困进度 0~1（5 秒满）
-  pulseCd: 0, pulseCdMax: 20,
-  damageDealt: 0, heatSpent: 0.0001,
-  warm: 0,               // 胜利暖色 0→1
-  blueEdge: 0,           // 寒潮逼近泛蓝
-  time: 0,
-  shakeT: 0,
-  bossAnnounceT: 0,
-  loseReason: '',
-  newRecord: false,
-  killCount: 0,
+/* 二叉小顶堆：供 Dijkstra 寻路用 */
+class MinHeap{
+  constructor(){this.a=[];}
+  get size(){return this.a.length;}
+  push(d,i){const a=this.a;a.push([d,i]);let n=a.length-1;
+    while(n>0){const p=(n-1)>>1;if(a[p][0]<=a[n][0])break;const t=a[p];a[p]=a[n];a[n]=t;n=p;}}
+  pop(){const a=this.a,top=a[0],last=a.pop();
+    if(a.length){a[0]=last;let n=0;
+      for(;;){const l=2*n+1,r=l+1;let m=n;
+        if(l<a.length&&a[l][0]<a[m][0])m=l;
+        if(r<a.length&&a[r][0]<a[m][0])m=r;
+        if(m===n)break;const t=a[m];a[m]=a[n];a[n]=t;n=m;}}
+    return top;}
+}
+
+/* ================= 画布 ================= */
+const W=1280,H=720,CELL=16,COLS=80,ROWS=45,N=COLS*ROWS;
+const cv=document.getElementById('cv'),ctx=cv.getContext('2d');
+function fit(){const s=Math.min(innerWidth/W,innerHeight/H);cv.style.width=(W*s)+'px';cv.style.height=(H*s)+'px';}
+addEventListener('resize',fit);fit();
+
+const LH={x:640,y:412};      // 灯塔基座中心
+const LAMP={x:640,y:348};    // 灯头（光束起点）
+const WALL_R=86,CORE_R=24;   // 防护墙半径 / 核心半径
+
+/* ================= 全局状态 ================= */
+let state='title',paused=false,time=0,playTime=0;
+let mx=640,my=200,mIn=false,aim=Math.PI,firing=false,mode='focus';
+let heat=30,heatMax=100,ohT=0,steamCd=0;
+let wallHp=100,wallMax=100,wallDown=false;
+let range=300,dmgMul=1,meltMul=1,coolMul=1,slowMul=1,ohMul=1;
+let score=0,combo=0,comboT=0;
+let wave=0,endless=false,tempLv=0,lastTempLv=0,tempWarn=0;
+let beasts=[],spawnQ=[],spawnT=0,spawnGap=2,waveActive=false,bannerT=0,clearT=0,wallHit=false,thudCd=0;
+let shake=0,flowT=0;
+let cards=[],tutStep=0,loseReason='';
+let rec={wave:0,score:0,win:0};
+try{const r=JSON.parse(localStorage.getItem('lh_rec'));if(r)rec=r;}catch(e){}
+let tutSeen=0;try{tutSeen=+localStorage.getItem('lh_tut')||0;}catch(e){}
+function saveRec(){try{localStorage.setItem('lh_rec',JSON.stringify(rec));}catch(e){}}
+
+/* ================= 音频（全程序化合成） ================= */
+let actx=null,master=null,muted=false,beamGain=null,beamO1=null,beamO2=null,nzBuf=null;
+function initAudio(){
+  if(actx)return;
+  try{actx=new (window.AudioContext||window.webkitAudioContext)();}catch(e){return;}
+  if(actx.state==='suspended')actx.resume();
+  master=actx.createGain();master.gain.value=muted?0:0.9;master.connect(actx.destination);
+  // 风雪底噪：循环噪声 + 低通 + 缓慢 LFO
+  nzBuf=actx.createBuffer(1,actx.sampleRate*2,actx.sampleRate);
+  const d=nzBuf.getChannelData(0);for(let i=0;i<d.length;i++)d[i]=Math.random()*2-1;
+  const src=actx.createBufferSource();src.buffer=nzBuf;src.loop=true;
+  const lp=actx.createBiquadFilter();lp.type='lowpass';lp.frequency.value=320;
+  const wg=actx.createGain();wg.gain.value=0.055;
+  src.connect(lp);lp.connect(wg);wg.connect(master);src.start();
+  const lfo=actx.createOscillator();lfo.frequency.value=0.09;
+  const lg=actx.createGain();lg.gain.value=0.02;
+  lfo.connect(lg);lg.connect(wg.gain);lfo.start();
+  // 光束嗡鸣：双振荡器，随热度变调
+  beamO1=actx.createOscillator();beamO1.type='sawtooth';
+  beamO2=actx.createOscillator();beamO2.type='sine';
+  const bf=actx.createBiquadFilter();bf.type='lowpass';bf.frequency.value=1100;
+  beamGain=actx.createGain();beamGain.gain.value=0;
+  beamO1.connect(bf);beamO2.connect(bf);bf.connect(beamGain);beamGain.connect(master);
+  beamO1.start();beamO2.start();
+}
+function beamSound(on,hr,focus){
+  if(!actx)return;const t=actx.currentTime;
+  const f=(focus?150:82)*(1+hr*0.5);
+  beamO1.frequency.setTargetAtTime(f,t,0.06);
+  beamO2.frequency.setTargetAtTime(f*2,t,0.06);
+  beamGain.gain.setTargetAtTime(on?(focus?0.075:0.05):0,t,0.05);
+}
+function env(type,f0,f1,dur,vol,delay){
+  if(!actx)return;const t=actx.currentTime+(delay||0);
+  const o=actx.createOscillator();o.type=type;o.frequency.setValueAtTime(f0,t);
+  if(f1)o.frequency.exponentialRampToValueAtTime(Math.max(1,f1),t+dur);
+  const gn=actx.createGain();gn.gain.setValueAtTime(vol,t);
+  gn.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+  o.connect(gn);gn.connect(master);o.start(t);o.stop(t+dur+0.05);
+}
+function hiss(){ // 雾兽消散嘶声
+  if(!actx)return;const t=actx.currentTime;
+  const s=actx.createBufferSource();s.buffer=nzBuf;
+  const bp=actx.createBiquadFilter();bp.type='bandpass';bp.frequency.value=2600;bp.Q.value=0.8;
+  const gn=actx.createGain();gn.gain.setValueAtTime(0.22,t);
+  gn.gain.exponentialRampToValueAtTime(0.0001,t+0.3);
+  s.connect(bp);bp.connect(gn);gn.connect(master);s.start(t);s.stop(t+0.35);
+}
+function bell(low){env('sine',low?130:196,0,1.6,0.35);env('sine',(low?130:196)*2.7,0,0.9,0.12);env('sine',(low?130:196)*1.5,0,1.2,0.08,0.02);}
+function click(){env('square',700,500,0.06,0.12);}
+function pick(){env('triangle',480,720,0.14,0.2);}
+function alarm(){env('square',620,620,0.12,0.18);env('square',470,470,0.12,0.18,0.16);}
+function thudS(){env('sine',110,45,0.18,0.28);}
+function crackS(){env('square',240,120,0.1,0.15);}
+function winJ(){[392,494,587,784].forEach((f,i)=>env('sine',f,0,0.5,0.22,i*0.16));}
+function loseJ(){env('sine',330,110,1.2,0.3);env('sine',196,65,1.6,0.25,0.3);}
+function toggleMute(){muted=!muted;if(master)master.gain.value=muted?0:0.9;}
+
+/* ================= 地形：积雪 / 水洼 / 冰面 ================= */
+const snow=new Float32Array(N),water=new Float32Array(N),ice=new Float32Array(N),heatT=new Float32Array(N),tex=new Float32Array(N);
+const tkey=new Uint8Array(N);
+const gc=document.createElement('canvas');gc.width=W;gc.height=H;
+const g=gc.getContext('2d');
+const C_GROUND=[40,52,74],C_SNOW=[198,212,230],C_WAT1=[13,36,58],C_WAT2=[30,68,106],C_ICE1=[86,110,138],C_ICE2=[175,203,222];
+const cellIdx=(x,y)=>clamp((y/CELL)|0,0,ROWS-1)*COLS+clamp((x/CELL)|0,0,COLS-1);
+function resetTerrain(){
+  for(let i=0;i<N;i++){snow[i]=clamp(0.85+Math.random()*0.3,0,1);water[i]=0;ice[i]=0;heatT[i]=0;tex[i]=Math.random();tkey[i]=255;}
+  g.clearRect(0,0,W,H);
+  for(let i=0;i<N;i++)drawCellGC(i);
+}
+function classKey(i){
+  const cls=water[i]>0.22?1:(ice[i]>0.3?2:0);
+  const dep=Math.min(3,(cls===0?snow[i]:(cls===1?water[i]:ice[i]))*3.99)|0;
+  return cls*4+dep;
+}
+function drawCellGC(i){
+  const x=(i%COLS)*CELL,y=((i/COLS)|0)*CELL,n=tex[i];
+  let col;
+  if(water[i]>0.22){col=mix3(C_WAT1,C_WAT2,clamp(water[i]*0.8+n*0.25,0,1));}
+  else if(ice[i]>0.3){col=mix3(C_ICE1,C_ICE2,clamp(0.3+ice[i]*0.6+n*0.2,0,1));}
+  else{col=mix3(C_GROUND,C_SNOW,clamp(snow[i]*(0.8+0.35*n),0,1));}
+  g.fillStyle=rgba(col,1);g.fillRect(x,y,CELL,CELL);
+}
+/* 融雪：光束命中的格子 积雪→水 */
+function meltTile(i,amt){
+  if(snow[i]>0.003){const t=Math.min(snow[i],amt);snow[i]-=t;water[i]=Math.min(1,water[i]+t);heatT[i]=0.9;}
+  else if(ice[i]>0.003){const t=Math.min(ice[i],amt*0.55);ice[i]-=t;water[i]=Math.min(1,water[i]+t);heatT[i]=0.9;}
+  else heatT[i]=0.5;
+}
+let spreadT=0;
+function updateTerrain(dt){
+  // 全格冻结 / 复雪 / 热衰减
+  const fr=0.045+tempLv*0.035; // 每 2 波气温骤降，复冻加快
+  for(let i=0;i<N;i++){
+    if(heatT[i]>0)heatT[i]-=dt;
+    if(water[i]>0.001&&heatT[i]<=0){const t=Math.min(water[i],fr*dt);water[i]-=t;ice[i]=Math.min(1,ice[i]+t);}
+    if(ice[i]>0.001){const t=Math.min(ice[i],0.012*dt);ice[i]-=t;snow[i]=Math.min(1,snow[i]+t*0.8);}
+    if(water[i]<0.001&&ice[i]<0.001&&snow[i]<1){snow[i]=Math.min(1,snow[i]+0.01*dt*(0.5+tex[i]*0.5));}
+  }
+  // 水洼扩散（形成改道）
+  spreadT-=dt;
+  if(spreadT<=0){
+    spreadT=0.3;
+    for(let i=0;i<N;i++){
+      if(water[i]<0.3)continue;
+      const x=i%COLS,y=(i/COLS)|0;
+      let best=-1,bw=water[i];
+      if(x>0&&water[i-1]<bw){bw=water[i-1];best=i-1;}
+      if(x<COLS-1&&water[i+1]<bw){bw=water[i+1];best=i+1;}
+      if(y>0&&water[i-COLS]<bw){bw=water[i-COLS];best=i-COLS;}
+      if(y<ROWS-1&&water[i+COLS]<bw){bw=water[i+COLS];best=i+COLS;}
+      if(best>=0){const t=(water[i]-bw)*0.12;if(t>0.002){water[i]-=t;water[best]=Math.min(1,water[best]+t);}}
+    }
+  }
+  // 脏格重绘（仅状态变化的格子）
+  for(let i=0;i<N;i++){
+    const k=classKey(i);
+    if(k!==tkey[i]){tkey[i]=k;drawCellGC(i);}
+  }
+}
+
+/* ================= 寻路：随融雪实时变化的流场 ================= */
+const distA=new Float32Array(N),distB=new Float32Array(N);
+const DIRS8=[[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]];
+const costNormal=i=>water[i]>0.22?4.2:(ice[i]>0.3?0.6:1);
+const costWind=i=>water[i]>0.22?11:(ice[i]>0.3?0.5:1); // 疾风雾绕开水洼
+function dijkstra(costFn,dist){
+  dist.fill(1e9);
+  const h=new MinHeap();
+  const si=cellIdx(LH.x,LH.y);
+  dist[si]=0;h.push(0,si);
+  const relax=(j,d)=>{const nd=d+costFn(j)*CELL;if(nd<dist[j]){dist[j]=nd;h.push(nd,j);}};
+  while(h.size){
+    const it=h.pop(),d=it[0],i=it[1];
+    if(d>dist[i])continue;
+    const x=i%COLS;
+    if(x>0)relax(i-1,d);
+    if(x<COLS-1)relax(i+1,d);
+    if(i>=COLS)relax(i-COLS,d);
+    if(i<N-COLS)relax(i+COLS,d);
+  }
+}
+function computeFlow(){dijkstra(costNormal,distA);dijkstra(costWind,distB);}
+
+/* ================= 雾兽 ================= */
+const TYPES={
+  fog:  {name:'雾团',   hp:80,  spd:34,r:16,dps:4, score:100,armor:0,  slide:1.7},
+  armor:{name:'冰甲兽', hp:130, spd:24,r:19,dps:6, score:180,armor:100,slide:1.0},
+  wind: {name:'疾风雾', hp:70,  spd:56,r:14,dps:5, score:150,armor:0,  slide:2.0,avoid:true},
+  boss: {name:'寒潮巨兽',hp:1500,spd:13,r:34,dps:12,score:2500,armor:600,slide:1.4,boss:true},
 };
-try {
-  const b = JSON.parse(localStorage.getItem('frostport_best') || '{"score":0,"wave":0}');
-  G.bestScore = b.score | 0; G.bestWave = b.wave | 0;
-} catch (e) { G.bestScore = 0; G.bestWave = 0; }
-
-/* ---------------- 输入 ---------------- */
-const mouse = { x: W / 2, y: 120, down: false };
-const keys = {};
-
-/* ---------------- 地形：雪 / 水 / 冰 ---------------- */
-const terrain = [];
-function initTerrain() {
-  terrain.length = 0;
-  for (let r = 0; r < H / CELL; r++) {
-    terrain[r] = [];
-    for (let c = 0; c < COLS; c++) {
-      terrain[r][c] = { snow: r >= ROWS_TOP ? 0.85 + Math.random() * 0.15 : 0, water: 0, ice: 0, iceP: 0 };
+function spawnBeast(type){
+  const T=TYPES[type],hpMul=1+Math.max(0,wave-12)*0.18;
+  beasts.push({type,x:W+30,y:rand(340,520),r:T.r,hp:T.hp*hpMul,maxHp:T.hp*hpMul,
+    armor:T.armor?T.armor*hpMul:0,maxArmor:T.armor*hpMul||1,
+    spd:T.spd*rand(0.9,1.1),seed:Math.random()*100,heatVis:0,slowT:0,
+    lane:rand(-10,10),tx:LH.x,ty:LH.y,atkCd:0,pulse:0});
+}
+function buildSpawnQ(n){
+  const q=[];
+  if(n>=12&&n%12===0){ // 寒潮巨兽波
+    for(let i=0;i<3;i++)q.push('fog');
+    q.push('boss');
+    const m=4+Math.floor(n/6);
+    for(let i=0;i<m;i++)q.push(i%2?'armor':'fog');
+  }else{
+    const c=5+Math.floor(n*1.7);
+    for(let i=0;i<c;i++){
+      const r=Math.random();
+      if(n>=5&&r<0.26)q.push('wind');
+      else if(n>=3&&r<0.5)q.push('armor');
+      else q.push('fog');
     }
   }
+  spawnQ=q;
 }
-function cellAt(x, y) {
-  const c = Math.floor(x / CELL), r = Math.floor(y / CELL);
-  if (r < 0 || r >= terrain.length || c < 0 || c >= COLS) return null;
-  if (r < ROWS_TOP) return null;
-  return terrain[r][c];
-}
-/* 地形演化：水在寒夜中结冰，冰逐渐回雪，积雪再生 */
-function updateTerrain(dt) {
-  const snowRegen = (G.wave >= 7 && G.state === 'wave') ? 0.06 : 0.02;
-  for (let r = ROWS_TOP; r < terrain.length; r++) {
-    for (let c = 0; c < COLS; c++) {
-      const t = terrain[r][c];
-      if (t.water > 0) {
-        // 寒夜让水洼结冰（约 2.5 秒）
-        const freezeRate = 0.4;
-        const f = Math.min(t.water, freezeRate * dt);
-        t.water -= f; t.ice += f;
-      }
-      if (t.ice > 0) {
-        // 冰面寿命：普通 22 秒，持久冰（Boss 制造）70 秒
-        const melt = dt / (t.iceP > 0 ? 70 : 22);
-        const m = Math.min(t.ice, melt);
-        t.ice -= m; t.snow += m * 0.6;
-        if (t.ice <= 0.001) t.iceP = 0;
-      }
-      if (t.snow < 1 && t.water < 0.05 && t.ice < 0.05) {
-        t.snow = Math.min(1, t.snow + snowRegen * dt);
-      }
+function beastStep(b,dt){
+  const T=TYPES[b.type];
+  // 选流场目标（疾风雾用避开水的场）
+  const fld=T.avoid?distB:distA;
+  const cx=clamp((b.x/CELL)|0,0,COLS-1),cy=clamp((b.y/CELL)|0,0,ROWS-1);
+  let bi=cy*COLS+cx,bd=fld[bi];
+  for(let k=0;k<8;k++){
+    const nx=cx+DIRS8[k][0],ny=cy+DIRS8[k][1];
+    if(nx<0||ny<0||nx>=COLS||ny>=ROWS)continue;
+    const j=ny*COLS+nx;
+    if(fld[j]<bd-2){bd=fld[j];bi=j;}
+  }
+  let tx=LH.x,ty=LH.y;
+  if(bd<1e8&&bi!==cy*COLS+cx){tx=((bi%COLS)+0.5)*CELL;ty=(((bi/COLS)|0)+0.5)*CELL;}
+  const dx=tx-b.x,dy=ty-b.y,d=Math.hypot(dx,dy)||1;
+  b.tx=tx-dy/d*b.lane;b.ty=ty+dx/d*b.lane;
+  // 地形速度修正：水洼减速、冰面打滑
+  const ci=cellIdx(b.x,b.y);
+  let sm=1;
+  if(water[ci]>0.22)sm=b.type==='armor'?0.75:0.42;
+  else if(ice[ci]>0.3)sm=T.slide;
+  if(b.slowT>0)sm*=Math.max(0.3,1-0.45*slowMul);
+  const md=Math.hypot(b.tx-b.x,b.ty-b.y)||1;
+  b.x+=(b.tx-b.x)/md*b.spd*sm*dt;
+  b.y+=(b.ty-b.y)/md*b.spd*sm*dt;
+  // 防护墙拦截 / 核心判定
+  const dl=Math.hypot(b.x-LH.x,b.y-LH.y);
+  if(!wallDown&&dl<WALL_R+b.r){
+    const k=(WALL_R+b.r)/dl;
+    b.x=LH.x+(b.x-LH.x)*k;b.y=LH.y+(b.y-LH.y)*k;
+    wallHp-=T.dps*dt;wallHit=true;
+    b.atkCd-=dt;
+    if(b.atkCd<=0){b.atkCd=0.5;sparkBurst(LH.x+(b.x-LH.x)*0.92,LH.y+(b.y-LH.y)*0.92,3);thudS();}
+    if(wallHp<=0){wallHp=0;wallDown=true;shake=14;loseCheck?0:0;txtP(LH.x,LH.y-130,'防护墙破碎了！','#ff8a6a');crackS();}
+  }else if(dl<CORE_R+b.r*0.4){
+    loseGame('core');return;
+  }
+  // Boss 寒气领域：周围水洼迅速结冰
+  if(b.type==='boss'){
+    const bcx=(b.x/CELL)|0,bcy=(b.y/CELL)|0;
+    for(let gy=bcy-9;gy<=bcy+9;gy++)for(let gx=bcx-9;gx<=bcx+9;gx++){
+      if(gx<0||gy<0||gx>=COLS||gy>=ROWS)continue;
+      const j=gy*COLS+gx;
+      if(water[j]>0.02){const t=Math.min(water[j],0.3*dt);water[j]-=t;ice[j]=Math.min(1,ice[j]+t);}
     }
+    b.pulse+=dt;
+    if(b.pulse>6){b.pulse=0;heat=Math.max(0,heat-6);bell(true);}
+  }
+  b.heatVis=Math.max(0,b.heatVis-dt*1.4);
+}
+function killBeastAt(i){
+  const b=beasts[i],T=TYPES[b.type];
+  const pts=Math.round(T.score*(1+0.12*Math.min(8,combo)));
+  score+=pts;combo++;comboT=3;
+  puffBurst(b.x,b.y,[150,185,205],b.type==='boss'?16:8);
+  steamBurst(b.x,b.y,b.type==='boss'?10:4);
+  hiss();if(b.type==='boss'){shake=16;winJ?0:0;env&&0;crackS();}
+  txtP(b.x,b.y-20,'+'+fmt(pts),'#ffd9a0');
+  beasts.splice(i,1);
+}
+function loseGame(reason){
+  if(state!=='playing')return;
+  loseReason=reason;firing=false;
+  rec.wave=Math.max(rec.wave,wave);rec.score=Math.max(rec.score,score);saveRec();
+  state='lose';loseJ();
+}
+
+/* ================= 光束：伤害 + 融雪 ================= */
+const beamActive=()=>firing&&ohT<=0&&state==='playing'&&!paused;
+const beamHalf=()=>mode==='focus'?0.06:0.26;
+function beamMelt(dt){
+  const half=beamHalf(),ca=Math.cos(aim),sa=Math.sin(aim);
+  const rate=(mode==='focus'?1.5:0.5)*meltMul*dt;
+  const pa=aim+Math.PI/2,pc=Math.cos(pa),ps=Math.sin(pa);
+  for(let t=14;t<range;t+=9){
+    const px=LAMP.x+ca*t,py=LAMP.y+sa*t;
+    const kMax=Math.max(0,Math.round(t*half/CELL));
+    for(let k=-kMax;k<=kMax;k++){
+      meltTile(cellIdx(px+pc*k*CELL,py+ps*k*CELL),rate*(k===0?1:0.55));
+    }
+    if(Math.random()<dt*3)steamPuff(px,py); // 融雪腾起白汽
   }
 }
-/* 在某点融化：雪→水。rate 为每秒速率，rad 为半径 */
-function meltGround(x, y, rad, rate, dt) {
-  const r0 = Math.floor((y - rad) / CELL), r1 = Math.floor((y + rad) / CELL);
-  const c0 = Math.floor((x - rad) / CELL), c1 = Math.floor((x + rad) / CELL);
-  for (let r = Math.max(ROWS_TOP, r0); r <= Math.min(terrain.length - 1, r1); r++) {
-    for (let c = Math.max(0, c0); c <= Math.min(COLS - 1, c1); c++) {
-      const cx = c * CELL + CELL / 2, cy = r * CELL + CELL / 2;
-      const d = Math.hypot(cx - x, cy - y);
-      if (d < rad) {
-        const t = terrain[r][c];
-        const amt = Math.min(t.snow, rate * dt);
-        t.snow -= amt; t.water += amt;
-      }
+function beamDamage(dt){
+  const half=beamHalf();
+  for(const b of beasts){
+    const dx=b.x-LAMP.x,dy=b.y-LAMP.y,d=Math.hypot(dx,dy);
+    if(d>range+b.r)continue;
+    const da=Math.abs(angDiff(Math.atan2(dy,dx),aim));
+    if(da<half+Math.atan2(b.r,Math.max(d,20))){
+      b.heatVis=Math.min(1,b.heatVis+dt*4);
+      let dps=(mode==='focus'?60:20)*dmgMul;
+      if(mode==='wide')b.slowT=0.4;
+      if(b.armor>0){
+        b.armor-=dps*(mode==='focus'?1.6:0.8)*dt;
+        b.hp-=dps*0.12*dt;
+        if(b.armor<=0&&b.maxArmor>0&&b.armor+dps*dt*1.6>0){crackS();puffBurst(b.x,b.y,[190,225,240],5);}
+        if(b.armor<0)b.armor=0;
+      }else b.hp-=dps*dt;
     }
-  }
-}
-/* 在某点冻结/制冰（Boss 寒雾弹落地）：水→持久冰，雪也可部分成冰面 */
-function freezeGround(x, y, rad, persist) {
-  const r0 = Math.floor((y - rad) / CELL), r1 = Math.floor((y + rad) / CELL);
-  const c0 = Math.floor((x - rad) / CELL), c1 = Math.floor((x + rad) / CELL);
-  for (let r = Math.max(ROWS_TOP, r0); r <= Math.min(terrain.length - 1, r1); r++) {
-    for (let c = Math.max(0, c0); c <= Math.min(COLS - 1, c1); c++) {
-      const cx = c * CELL + CELL / 2, cy = r * CELL + CELL / 2;
-      if (Math.hypot(cx - x, cy - y) < rad) {
-        const t = terrain[r][c];
-        const f = Math.max(t.water * 0.8, t.snow * 0.35);
-        t.water -= Math.min(t.water, t.water * 0.8);
-        t.snow -= Math.min(t.snow, t.snow * 0.35);
-        t.ice += f;
-        if (persist) t.iceP = 1;
-      }
-    }
-  }
-}
-
-/* ---------------- 雾兽 ---------------- */
-const enemies = [];
-const shots = [];   // 寒雾弹
-const ETYPES = {
-  wisp:   { hp: 20, spd: 44, r: 14, score: 10, col: '168,196,220' },
-  spitter:{ hp: 30, spd: 36, r: 16, score: 25, col: '150,170,215' },
-  armor:  { hp: 40, spd: 28, r: 19, score: 50, col: '185,215,235' },
-  boss:   { hp: 900, spd: 20, r: 44, score: 300, col: '140,160,205' },
-};
-function makeEnemy(type, x, y, wave) {
-  const b = ETYPES[type];
-  const e = {
-    type, x, y, r: b.r,
-    hp: b.hp + wave * (type === 'boss' ? 0 : 6),
-    maxHp: b.hp + wave * (type === 'boss' ? 0 : 6),
-    spd: b.spd + wave * (type === 'boss' ? 0 : 2.5),
-    angle: Math.atan2(LH.y - y, LH.x - x),
-    shell: type === 'armor' ? 60 + wave * 9 : 0,
-    maxShell: type === 'armor' ? 60 + wave * 9 : 0,
-    fireCd: 1.5 + Math.random(),
-    skillCd: type === 'boss' ? 4 : 0,
-    kx: 0, ky: 0,          // 击退/滑行速度
-    seed: Math.random() * 100,
-    hitFlash: 0,
-  };
-  if (type === 'boss') e.hp = e.maxHp = 900;
-  return e;
-}
-function spawnWave(n) {
-  G.wave = n; G.earlyCalled = false; G.waveContact = false;
-  G.spawnQueue = [];
-  const q = G.spawnQueue;
-  const add = (t, c) => { for (let i = 0; i < c; i++) q.push(t); };
-  if (n === 1) add('wisp', 6);
-  else if (n === 2) add('wisp', 10);
-  else if (n === 3) { add('wisp', 8); add('spitter', 3); }
-  else if (n === 4) { add('wisp', 10); add('spitter', 5); }
-  else if (n === 5) { add('wisp', 8); add('spitter', 3); add('armor', 3); }
-  else if (n === 6) { add('wisp', 10); add('spitter', 5); add('armor', 4); }
-  else if (n === 7) { add('wisp', 12); add('spitter', 6); add('armor', 5); }
-  else if (n === 8) { q.push('boss'); }
-  // 打乱普通顺序，Boss 固定最后压轴
-  if (n < 8) q.sort(() => Math.random() - 0.5);
-  G.breakTimer = 0.8;
-  if (n === 8) { G.bossAnnounceT = 3.2; sfxBossTrem(true); }
-}
-function edgeSpawn() {
-  // 从画面外边缘（主要上方与两侧）进入
-  const side = Math.random();
-  if (side < 0.6) return { x: 60 + Math.random() * (W - 120), y: -30 };
-  if (side < 0.8) return { x: -30, y: 60 + Math.random() * (GROUND_Y + 200) };
-  return { x: W + 30, y: 60 + Math.random() * (GROUND_Y + 200) };
-}
-
-function updateEnemies(dt) {
-  // 出场排队
-  if (G.spawnQueue.length > 0) {
-    G.breakTimer -= dt;
-    if (G.breakTimer <= 0) {
-      const t = G.spawnQueue.shift();
-      const p = edgeSpawn();
-      enemies.push(makeEnemy(t, p.x, p.y, G.wave));
-      G.breakTimer = 0.7 + Math.random() * 0.6;
-    }
-  }
-  for (let i = enemies.length - 1; i >= 0; i--) {
-    const e = enemies[i];
-    e.hitFlash = Math.max(0, e.hitFlash - dt * 5);
-    const dx = LH.x - e.x, dy = LH.y - e.y;
-    const dist = Math.hypot(dx, dy);
-    const cell = cellAt(e.x, e.y);
-    const onIce = cell && cell.ice > 0.5;
-    const inWater = cell && cell.water > 0.5 && !onIce;
-
-    // 蒸发周围雪水：第 4 波起雾兽更冷冽，克制冰面战术；Boss 蒸发极强
-    if (G.wave >= 4 || e.type === 'boss') {
-      const vr = e.type === 'boss' ? 62 : 26;
-      const vrate = e.type === 'boss' ? 2.2 : 0.8;
-      const r0 = Math.floor((e.y - vr) / CELL), r1 = Math.floor((e.y + vr) / CELL);
-      const c0 = Math.floor((e.x - vr) / CELL), c1 = Math.floor((e.x + vr) / CELL);
-      for (let r = Math.max(ROWS_TOP, r0); r <= Math.min(terrain.length - 1, r1); r++)
-        for (let c = Math.max(0, c0); c <= Math.min(COLS - 1, c1); c++) {
-          const t = terrain[r][c];
-          if (Math.hypot(c * CELL + 16 - e.x, r * CELL + 16 - e.y) < vr) {
-            const w = Math.min(t.water, vrate * dt);
-            t.water -= w; t.ice -= Math.min(t.ice, vrate * 0.4 * dt);
-            t.snow += w * 0.3;
-          }
-        }
-    }
-
-    // 移动：转向速率在冰面大幅降低 → 滑行偏移（融雪改道核心）
-    const turnRate = onIce ? 1.1 : 5.5;
-    const want = Math.atan2(dy, dx);
-    let diff = want - e.angle;
-    while (diff > Math.PI) diff -= TAU;
-    while (diff < -Math.PI) diff += TAU;
-    const maxTurn = turnRate * dt;
-    e.angle += Math.max(-maxTurn, Math.min(maxTurn, diff));
-    let spd = e.spd;
-    if (e.type === 'armor' && e.shell > 0) spd = 26;
-    if (inWater) spd *= 0.45;                 // 水洼减速
-    if (e.type === 'spitter' && dist < 240) spd *= 0.25;  // 远程种进入射程后近乎停下
-    const mvx = Math.cos(e.angle) * spd + e.kx;
-    const mvy = Math.sin(e.angle) * spd + e.ky;
-    e.x += mvx * dt; e.y += mvy * dt;
-    // 击退衰减：冰面上摩擦极低 → 被脉冲打飞后滑得很远
-    const fric = onIce ? 0.5 : 6;
-    const f = Math.exp(-fric * dt);
-    e.kx *= f; e.ky *= f;
-
-    // 远程寒雾兽：射程内喷吐寒雾弹
-    if (e.type === 'spitter' && dist < 300) {
-      e.fireCd -= dt;
-      if (e.fireCd <= 0) {
-        e.fireCd = 3;
-        // 目标点带随机偏移：部分命中灯塔，部分落地改地形
-        const tx = LH.x + (Math.random() - 0.5) * 130;
-        const ty = LH.y + (Math.random() - 0.5) * 130;
-        const a = Math.atan2(ty - e.y, tx - e.x);
-        shots.push({ x: e.x, y: e.y, vx: Math.cos(a) * 135, vy: Math.sin(a) * 135, life: 4, r: 7 });
-        sfxSpit();
-      }
-    }
-    // Boss 技能：交替召唤小兽 / 冻结冰面环
-    if (e.type === 'boss') {
-      e.skillCd -= dt;
-      if (e.skillCd <= 0) {
-        e.skillCd = 6;
-        if (Math.random() < 0.5) {
-          for (let k = 0; k < 3; k++) {
-            const a = Math.random() * TAU;
-            enemies.push(makeEnemy('wisp', e.x + Math.cos(a) * 70, e.y + Math.sin(a) * 70, 8));
-          }
-          sfxSummon();
-        } else {
-          freezeGround(e.x, e.y, 200, true);
-          frostRings.push({ x: e.x, y: e.y, r: 0, maxR: 200 });
-          sfxFreeze();
-        }
-      }
-    }
-
-    // 围困判定
-    if (dist < LH.r + 34) {
-      G.siege += dt / 5; G.waveContact = true;
-      if (G.siege >= 1) { loseGame('灯塔被雾兽围困，炉火在寒雾中熄灭……'); return; }
-    }
-    // 出画外太远拉回
-    if (e.y > H + 60) e.y = H + 60;
-    if (e.x < -80) e.x = -80;
-    if (e.x > W + 80) e.x = W + 80;
-
-    // 死亡
-    if (e.hp <= 0) {
-      enemies.splice(i, 1);
-      let sc = ETYPES[e.type].score;
-      if (G.earlyCalled) sc = Math.round(sc * 1.2);   // 提前召唤 +20%
-      G.score += sc; G.killCount++;
-      burstParticles(e.x, e.y, 'melt', e.type === 'boss' ? 26 : 10);
-      sfxKill(e.type === 'boss');
-      if (e.type === 'boss') sfxBossTrem(false);
-    }
-  }
-  // 兽间简单分离，避免叠团
-  for (let i = 0; i < enemies.length; i++)
-    for (let j = i + 1; j < enemies.length; j++) {
-      const a = enemies[i], b = enemies[j];
-      const dx = b.x - a.x, dy = b.y - a.y;
-      const d = Math.hypot(dx, dy) || 1;
-      const min = a.r + b.r;
-      if (d < min) {
-        const push = (min - d) / 2;
-        const nx = dx / d, ny = dy / d;
-        a.x -= nx * push; a.y -= ny * push;
-        b.x += nx * push; b.y += ny * push;
-      }
-    }
-}
-
-/* ---------------- 寒雾弹 ---------------- */
-const frostRings = [];  // Boss 冻结环视觉
-function updateShots(dt) {
-  for (let i = shots.length - 1; i >= 0; i--) {
-    const s = shots[i];
-    s.x += s.vx * dt; s.y += s.vy * dt; s.life -= dt;
-    const d = Math.hypot(s.x - LH.x, s.y - LH.y);
-    if (d < LH.r + 8) {
-      // 命中灯塔：扣热度、累积冻结值（过冷时翻倍，对应 PRD 失败条件二）
-      G.heat = Math.max(0, G.heat - 10);
-      G.freeze = Math.min(G.freezeMax, G.freeze + (G.overcold ? 20 : 12));
-      burstParticles(s.x, s.y, 'ice', 8);
-      sfxHitTower();
-      shots.splice(i, 1);
-      if (G.freeze >= G.freezeMax) { loseGame('炉心被 Boss 寒雾彻底冻结，灯塔之光黯灭……'); return; }
-      continue;
-    }
-    if (s.life <= 0 || s.x < -20 || s.x > W + 20 || s.y > H + 20) {
-      // 落地：制造一小片冰面（地形改道是双刃剑）
-      if (s.y > GROUND_Y - 10 && s.x > 0 && s.x < W && s.y < H) {
-        freezeGround(s.x, s.y, 46, false);
-        burstParticles(s.x, s.y, 'ice', 6);
-      }
-      shots.splice(i, 1);
-    }
-  }
-  for (let i = frostRings.length - 1; i >= 0; i--) {
-    const fr = frostRings[i];
-    fr.r += 260 * dt;
-    if (fr.r >= fr.maxR) frostRings.splice(i, 1);
   }
 }
 
-/* ---------------- 光束 / 脉冲 ---------------- */
-const beam = { active: false, ex: 0, ey: 0, hitE: null };
-function updateBeam(dt) {
-  beam.active = mouse.down && (G.state === 'wave' || G.state === 'wavebreak');
-  const ang = Math.atan2(mouse.y - (LH.y - 34), mouse.x - LH.x);
-  beam.angle = ang;
-  const ox = LH.x + Math.cos(ang) * 30, oy = (LH.y - 34) + Math.sin(ang) * 30;
-  const maxLen = 760;
-  let hit = null, hx = 0, hy = 0;
-  // 沿线步进找最近命中的雾兽
-  for (let d = 20; d < maxLen; d += 7) {
-    const px = ox + Math.cos(ang) * d, py = oy + Math.sin(ang) * d;
-    let found = null;
-    for (const e of enemies) {
-      if (Math.hypot(px - e.x, py - e.y) < e.r + 4) { found = e; break; }
-    }
-    if (found) { hit = found; hx = px; hy = py; break; }
+/* ================= 粒子 ================= */
+let parts=[];
+function addP(p){if(parts.length<420)parts.push(p);}
+function puffBurst(x,y,col,n){for(let i=0;i<n;i++)addP({t:'pf',x:x+rand(-8,8),y:y+rand(-8,8),vx:rand(-28,28),vy:rand(-28,28),r:rand(6,14),life:rand(0.5,0.9),max:1,col});}
+function sparkBurst(x,y,n){for(let i=0;i<n;i++)addP({t:'sp',x,y,vx:rand(-90,90),vy:rand(-130,10),life:rand(0.25,0.5),max:1});}
+function steamPuff(x,y){addP({t:'st',x:x+rand(-8,8),y,vx:rand(-6,6),vy:rand(-40,-22),r:rand(4,9),life:rand(0.8,1.4),max:1.4});}
+function steamBurst(x,y,n){for(let i=0;i<n;i++)steamPuff(x,y);}
+function rippleAt(x,y){addP({t:'rp',x,y,r:2,vr:rand(10,18),life:rand(0.8,1.4),max:1.4});}
+function txtP(x,y,s,col){addP({t:'tx',x,y,vy:-26,life:1.3,max:1.3,s,col});}
+function updateParts(dt){
+  for(let i=parts.length-1;i>=0;i--){
+    const p=parts[i];p.life-=dt;
+    if(p.life<=0){parts.splice(i,1);continue;}
+    if(p.t==='pf'||p.t==='st'){p.x+=p.vx*dt;p.y+=p.vy*dt;}
+    else if(p.t==='sp'){p.x+=p.vx*dt;p.y+=p.vy*dt;p.vy+=300*dt;}
+    else if(p.t==='rp'){p.r+=p.vr*dt;}
+    else if(p.t==='tx'){p.y+=p.vy*dt;}
   }
-  if (hit) {
-    beam.ex = hx; beam.ey = hy; beam.hitE = hit;
-    let dmg = (G.overcold ? 15 : 30) * dt;   // 过冷伤害减半
-    if (hit.shell > 0) {
-      const s = Math.min(hit.shell, dmg);
-      hit.shell -= s; G.damageDealt += s;
-      hit.hp -= (dmg - s) * 0.2;   // 壳未破时几乎打不动本体
-    } else {
-      hit.hp -= dmg; G.damageDealt += dmg;
-    }
-    hit.hitFlash = 1;
-    // 命中白汽
-    if (Math.random() < dt * 30) spawnParticle(hx + (Math.random() - 0.5) * 12, hy - 6, 'steam');
-    // 热度消耗
-    const cost = 18 * dt;
-    G.heat = Math.max(0, G.heat - cost); G.heatSpent += cost;
-  } else {
-    beam.hitE = null;
-    const d = Math.min(maxLen, Math.hypot(mouse.x - ox, mouse.y - oy));
-    beam.ex = ox + Math.cos(ang) * d; beam.ey = oy + Math.sin(ang) * d;
-    // 光束照地融雪：端点主融，沿途弱融 → 扫过留下融化轨迹，用于雕刻冰面
-    const cost = 12 * dt;
-    G.heat = Math.max(0, G.heat - cost); G.heatSpent += cost;
-    if (beam.ey > GROUND_Y - 20) {
-      meltGround(beam.ex, beam.ey, 62, 1.3, dt);
-      if (Math.random() < dt * 14) spawnParticle(beam.ex + (Math.random() - 0.5) * 30, beam.ey, 'steam');
-    }
-    for (let dd = 60; dd < d; dd += 56) {
-      const px = ox + Math.cos(ang) * dd, py = oy + Math.sin(ang) * dd;
-      if (py > GROUND_Y) meltGround(px, py, 26, 0.55, dt);
-    }
-  }
-  // 热度自然回温 / 过冷逻辑
-  if (!beam.active) G.heatSpent += 0;
-  if (G.overcold) {
-    G.heat = Math.min(G.heatMax, G.heat + 5 * dt);
-    if (G.heat >= 35) G.overcold = false;
-  } else {
-    G.heat = Math.min(G.heatMax, G.heat + 14 * dt);
-    if (G.heat <= 0.01) { G.overcold = true; sfxOvercold(); }
-  }
-  // 冻结值自然消退
-  G.freeze = Math.max(0, G.freeze - 6 * dt);
-  beamOn(beam.active && !G.overcold, beam.active && G.overcold);
 }
-function firePulse() {
-  if (G.pulseCd > 0 || G.state !== 'wave' && G.state !== 'wavebreak') return;
-  if (G.heat < 15) return;
-  G.pulseCd = G.pulseCdMax;
-  G.heat -= 15; G.heatSpent += 15;
-  G.freeze = 0;
-  frostRings.push({ x: LH.x, y: LH.y, r: 0, maxR: 220, warm: true });
-  for (const e of enemies) {
-    const d = Math.hypot(e.x - LH.x, e.y - LH.y);
-    if (d < 220) {
-      const dmg = 40;
-      if (e.shell > 0) { const s = Math.min(e.shell, dmg); e.shell -= s; e.hp -= (dmg - s) * 0.3; }
-      else e.hp -= dmg;
-      G.damageDealt += dmg;
-      e.hitFlash = 1;
-      // 击退：冰面上会滑出很远（组合技：脉冲+冰面）
-      const a = Math.atan2(e.y - LH.y, e.x - LH.x);
-      e.kx += Math.cos(a) * 240; e.ky += Math.sin(a) * 240;
-    }
+/* 飘雪（双层视差） */
+const snowParts=[];
+for(let i=0;i<150;i++)snowParts.push({x:Math.random()*W,y:Math.random()*H,v:rand(18,60),ph:Math.random()*TAU,s:rand(0.8,2.4),layer:i<100?0:1});
+function updateSnow(dt){
+  for(const p of snowParts){
+    p.y+=p.v*(p.layer?1.7:1)*dt;
+    p.x+=Math.sin(time*0.8+p.ph)*(p.layer?16:8)*dt;
+    if(p.y>H+4){p.y=-4;p.x=Math.random()*W;}
+    if(p.x>W+4)p.x=-4;if(p.x<-4)p.x=W+4;
   }
-  // 大范围融雪
-  meltGround(LH.x, LH.y, 200, 10, 0.05);
-  meltGround(LH.x, LH.y, 200, 10, 0.05);
-  burstParticles(LH.x, LH.y, 'steam', 24);
-  sfxPulse();
-  G.shakeT = 0.3;
+}
+const stars=[];for(let i=0;i<70;i++)stars.push({x:Math.random()*W,y:Math.random()*280,s:rand(0.5,1.6),ph:Math.random()*TAU});
+const CRACKS=[0.4,2.1,3.9,5.4];
+
+/* ================= 波次 / 强化 / 记录 ================= */
+const UPGRADES=[
+  {n:'加长灯臂',d:'光束射程 +70',f:()=>range+=70},
+  {n:'扩容锅炉',d:'热度上限 +30',f:()=>{heatMax+=30;heat=Math.min(heat,heatMax);}},
+  {n:'强化透镜',d:'融雪效率 +35%',f:()=>meltMul*=1.35},
+  {n:'炽热芯焰',d:'光束伤害 +25%',f:()=>dmgMul*=1.25},
+  {n:'铜鳍散热',d:'自然散热 +35%',f:()=>coolMul*=1.35},
+  {n:'砌墙工坊',d:'修复墙体 50，耐久上限 +10',f:()=>{wallMax+=10;wallHp=Math.min(wallMax,wallHp+50);}},
+  {n:'重型散照',d:'散照减速更强',f:()=>slowMul*=1.4},
+  {n:'快速泄压',d:'过热冷却时间 -30%',f:()=>ohMul*=0.7},
+];
+function makeCards(){
+  const pool=UPGRADES.slice();
+  cards=[];
+  while(cards.length<3&&pool.length){cards.push(pool.splice((Math.random()*pool.length)|0,1)[0]);}
+}
+function startWave(n){
+  wave=n;
+  tempLv=Math.min(5,((n-1)/2)|0);
+  if(tempLv>lastTempLv){tempWarn=2.5;lastTempLv=tempLv;}
+  wallHp=Math.min(wallMax,wallHp+10); // 波次间隙小修
+  buildSpawnQ(n);
+  spawnGap=Math.max(0.45,2.0-n*0.09);
+  spawnT=1.4;bannerT=2.2;waveActive=true;wallHit=false;
+  computeFlow();
+  bell(n%12===0&&n>=12);
+  state='playing';paused=false;
+}
+function startGame(){
+  score=0;combo=0;comboT=0;endless=false;
+  range=300;dmgMul=1;meltMul=1;coolMul=1;slowMul=1;ohMul=1;
+  heatMax=100;heat=30;ohT=0;
+  wallMax=100;wallHp=100;wallDown=false;
+  beasts=[];parts=[];playTime=0;lastTempLv=0;tempWarn=0;mode='focus';
+  resetTerrain();computeFlow();
+  startWave(1);
+}
+function openPostWave(){
+  if(wave===12&&!endless){
+    rec.wave=Math.max(rec.wave,12);rec.score=Math.max(rec.score,score);
+    rec.win=rec.win?Math.min(rec.win,playTime):playTime;saveRec();
+    state='win';winJ();
+  }else{makeCards();state='upgrade';}
+}
+function pickUpgrade(i){
+  if(state!=='upgrade'||!cards[i])return;
+  cards[i].f();pick();
+  state='playing';startWave(wave+1);
+}
+function toggleMode(){mode=mode==='focus'?'wide':'focus';click();}
+
+/* ================= 主更新 ================= */
+function playStep(dt){
+  playTime+=dt;
+  comboT-=dt;if(comboT<=0)combo=0;
+  tempWarn=Math.max(0,tempWarn-dt);
+  bannerT-=dt;thudCd-=dt;
+  // 瞄准：灯头带一点机械转动迟滞
+  const want=Math.atan2(my-LAMP.y,mx-LAMP.x);
+  aim+=clamp(angDiff(want,aim),-4.5*dt,4.5*dt);
+  // 热度：持续加热 → 过热强制冷却
+  if(ohT>0){
+    ohT-=dt;heat=Math.max(35,heat-40*dt);
+    steamCd-=dt;
+    if(steamCd<=0){steamCd=0.08;steamPuff(LAMP.x,LAMP.y-6);}
+    if(ohT<=0)heat=40;
+  }else if(firing){
+    const gain=(mode==='focus'?20:13)*Math.max(0.55,1-tempLv*0.09);
+    heat+=gain*dt;
+    if(heat>=heatMax){heat=heatMax;ohT=3.2*ohMul;alarm();}
+  }else{
+    heat=Math.max(0,heat-9*coolMul*dt);
+  }
+  const bOn=beamActive();
+  if(bOn){beamMelt(dt);beamDamage(dt);}
+  // 流场重算（融雪改道后路线实时变化）
+  flowT-=dt;
+  if(flowT<=0){computeFlow();flowT=0.45;}
+  // 出怪
+  if(waveActive&&bannerT<=0&&spawnQ.length>0){
+    spawnT-=dt;
+    if(spawnT<=0){const t=spawnQ.shift();spawnBeast(t);spawnT=t==='boss'?3.4:spawnGap;}
+  }
+  // 雾兽更新 + 死亡清算
+  for(let i=beasts.length-1;i>=0;i--){
+    beastStep(beasts[i],dt);
+    if(state!=='playing')return;
+    if(beasts[i]&&beasts[i].hp<=0)killBeastAt(i);
+  }
+  // 波次肃清判定
+  if(waveActive&&spawnQ.length===0&&beasts.length===0&&bannerT<=0){
+    waveActive=false;clearT=1.0;
+    score+=150;txtP(LH.x,LH.y-110,'波次肃清 +150','#ffd9a0');
+    if(!wallHit){score+=400;txtP(LH.x,LH.y-142,'无伤奖励 +400','#9fe0b0');}
+  }
+  if(!waveActive&&clearT>0){clearT-=dt;if(clearT<=0)openPostWave();}
+  updateTerrain(dt);
+  updateParts(dt);
+  updateSnow(dt);
+  // 随机水面涟漪
+  for(let k=0;k<3;k++){
+    const j=(Math.random()*N)|0;
+    if(water[j]>0.22)rippleAt((j%COLS+0.5)*CELL,(((j/COLS)|0)+0.5)*CELL);
+  }
+  shake=Math.max(0,shake-30*dt);
+}
+function update(dt){
+  time+=dt;
+  updateSnow(dt);
+  if(state==='title'||state==='tutorial'){aim+=dt*0.25;updateParts(dt);}
+  else if(state==='playing'){if(!paused)playStep(dt);}
+  else{updateParts(dt);}
+  beamSound(beamActive(),heat/heatMax,mode==='focus');
 }
 
-/* ---------------- 粒子 ---------------- */
-const particles = [];
-let snowflakes = [];
-let snowTarget = 140;
-function spawnParticle(x, y, type) {
-  if (particles.length > 260) return;
-  const p = { x, y, type };
-  if (type === 'steam') { p.vx = (Math.random() - 0.5) * 30; p.vy = -30 - Math.random() * 40; p.life = 0.6 + Math.random() * 0.4; p.size = 4 + Math.random() * 6; }
-  else if (type === 'melt') { p.vx = (Math.random() - 0.5) * 90; p.vy = (Math.random() - 0.5) * 90 - 30; p.life = 0.5 + Math.random() * 0.4; p.size = 3 + Math.random() * 4; }
-  else if (type === 'ice') { p.vx = (Math.random() - 0.5) * 120; p.vy = (Math.random() - 0.5) * 120; p.life = 0.4 + Math.random() * 0.3; p.size = 2 + Math.random() * 3; }
-  p.maxLife = p.life;
-  particles.push(p);
+/* ================= 渲染 ================= */
+function rr(x,y,w,h,r){
+  ctx.beginPath();
+  ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();
 }
-function burstParticles(x, y, type, n) { for (let i = 0; i < n; i++) spawnParticle(x + (Math.random() - 0.5) * 16, y + (Math.random() - 0.5) * 16, type); }
-function updateParticles(dt) {
-  for (let i = particles.length - 1; i >= 0; i--) {
-    const p = particles[i];
-    p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
-    if (p.type === 'steam') p.vy -= 20 * dt;
-    if (p.life <= 0) particles.splice(i, 1);
-  }
-  // 飘雪（数量自适应）
-  while (snowflakes.length < snowTarget)
-    snowflakes.push({ x: Math.random() * W, y: Math.random() * H, v: 40 + Math.random() * 60, drift: Math.random() * TAU, size: 1 + Math.random() * 2.2 });
-  for (const s of snowflakes) {
-    s.y += s.v * dt; s.drift += dt;
-    s.x += Math.sin(s.drift) * 22 * dt + (G.wave >= 7 ? 55 * dt : 14 * dt); // 波 7+ 暴风雪横向风
-    if (s.y > H + 5) { s.y = -5; s.x = Math.random() * W; }
-    if (s.x > W + 5) s.x = -5;
-  }
-}
-
-/* ---------------- 音频（全部程序化合成） ---------------- */
-let AC = null, master = null, windGain = null, muted = false;
-let beamNode = null, beamGainN = null, bossNode = null, bossGainN = null;
-function audioInit() {
-  if (AC) return;
-  try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { AC = null; return; }
-  master = AC.createGain(); master.gain.value = muted ? 0 : 1; master.connect(AC.destination);
-  // 风雪底噪：循环白噪 + 低通
-  const len = AC.sampleRate * 2;
-  const buf = AC.createBuffer(1, len, AC.sampleRate);
-  const d = buf.getChannelData(0);
-  for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
-  const src = AC.createBufferSource(); src.buffer = buf; src.loop = true;
-  const lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 380;
-  windGain = AC.createGain(); windGain.gain.value = 0.05;
-  src.connect(lp); lp.connect(windGain); windGain.connect(master); src.start();
-  // 光束持续音：锯齿波（按住时开启）
-  beamNode = AC.createOscillator(); beamNode.type = 'sawtooth'; beamNode.frequency.value = 130;
-  beamGainN = AC.createGain(); beamGainN.gain.value = 0;
-  const blp = AC.createBiquadFilter(); blp.type = 'lowpass'; blp.frequency.value = 900;
-  beamNode.connect(blp); blp.connect(beamGainN); beamGainN.connect(master); beamNode.start();
-  // Boss 低音震颤
-  bossNode = AC.createOscillator(); bossNode.type = 'square'; bossNode.frequency.value = 52;
-  bossGainN = AC.createGain(); bossGainN.gain.value = 0;
-  const trem = AC.createOscillator(); trem.type = 'sine'; trem.frequency.value = 7;
-  const tremG = AC.createGain(); tremG.gain.value = 0.5;
-  trem.connect(tremG); tremG.connect(bossGainN.gain); trem.start();
-  const blp2 = AC.createBiquadFilter(); blp2.type = 'lowpass'; blp2.frequency.value = 200;
-  bossNode.connect(blp2); blp2.connect(bossGainN); bossGainN.connect(master); bossNode.start();
-}
-function beamOn(normal, cold) {
-  if (!AC) return;
-  const t = AC.currentTime;
-  beamGainN.gain.setTargetAtTime(normal ? 0.055 : (cold ? 0.035 : 0), t, 0.05);
-  beamNode.frequency.setTargetAtTime(cold ? 85 : 130, t, 0.1);
-}
-function sfxBossTrem(on) { if (AC) bossGainN.gain.setTargetAtTime(on ? 0.09 : 0, AC.currentTime, 0.4); }
-let lastBubble = 0;
-function sfxBubble() {   // 融化气泡：正弦频率下滑
-  if (!AC) return;
-  const now = performance.now();
-  if (now - lastBubble < 70) return;
-  lastBubble = now;
-  const o = AC.createOscillator(), g = AC.createGain();
-  o.type = 'sine';
-  o.frequency.setValueAtTime(500 + Math.random() * 250, AC.currentTime);
-  o.frequency.exponentialRampToValueAtTime(160, AC.currentTime + 0.14);
-  g.gain.setValueAtTime(0.05, AC.currentTime);
-  g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime + 0.15);
-  o.connect(g); g.connect(master); o.start(); o.stop(AC.currentTime + 0.16);
-}
-function sfxKill(big) {  // 击杀：噪声爆破 + 下滑
-  if (!AC) return;
-  const t = AC.currentTime;
-  const o = AC.createOscillator(), g = AC.createGain();
-  o.type = 'sine';
-  o.frequency.setValueAtTime(big ? 300 : 420, t);
-  o.frequency.exponentialRampToValueAtTime(70, t + 0.35);
-  g.gain.setValueAtTime(big ? 0.22 : 0.12, t);
-  g.gain.exponentialRampToValueAtTime(0.001, t + 0.4);
-  o.connect(g); g.connect(master); o.start(); o.stop(t + 0.42);
-  const len = AC.sampleRate * 0.2, buf = AC.createBuffer(1, len, AC.sampleRate);
-  const dd = buf.getChannelData(0);
-  for (let i = 0; i < len; i++) dd[i] = (Math.random() * 2 - 1) * (1 - i / len);
-  const s = AC.createBufferSource(); s.buffer = buf;
-  const g2 = AC.createGain(); g2.gain.value = big ? 0.18 : 0.09;
-  s.connect(g2); g2.connect(master); s.start();
-  sfxBubble();
-}
-function sfxPulse() {    // 回温脉冲：上扫 + 噪声
-  if (!AC) return;
-  const t = AC.currentTime;
-  const o = AC.createOscillator(), g = AC.createGain();
-  o.type = 'sine';
-  o.frequency.setValueAtTime(180, t);
-  o.frequency.exponentialRampToValueAtTime(640, t + 0.35);
-  g.gain.setValueAtTime(0.18, t);
-  g.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
-  o.connect(g); g.connect(master); o.start(); o.stop(t + 0.5);
-}
-function sfxSpit() {
-  if (!AC) return;
-  const t = AC.currentTime;
-  const o = AC.createOscillator(), g = AC.createGain();
-  o.type = 'triangle';
-  o.frequency.setValueAtTime(260, t);
-  o.frequency.exponentialRampToValueAtTime(90, t + 0.25);
-  g.gain.setValueAtTime(0.08, t);
-  g.gain.exponentialRampToValueAtTime(0.001, t + 0.28);
-  o.connect(g); g.connect(master); o.start(); o.stop(t + 0.3);
-}
-function sfxHitTower() { sfxSpit(); if (AC) { const g = AC.createGain(), o = AC.createOscillator(); o.type = 'sawtooth'; o.frequency.value = 110; g.gain.setValueAtTime(0.09, AC.currentTime); g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime + 0.2); o.connect(g); g.connect(master); o.start(); o.stop(AC.currentTime + 0.22); } }
-function sfxOvercold() {
-  if (!AC) return;
-  const t = AC.currentTime;
-  for (let k = 0; k < 2; k++) {
-    const o = AC.createOscillator(), g = AC.createGain();
-    o.type = 'square'; o.frequency.value = 200;
-    g.gain.setValueAtTime(0.001, t + k * 0.22);
-    g.gain.setValueAtTime(0.08, t + k * 0.22 + 0.02);
-    g.gain.exponentialRampToValueAtTime(0.001, t + k * 0.22 + 0.16);
-    o.connect(g); g.connect(master); o.start(t + k * 0.22); o.stop(t + k * 0.22 + 0.2);
-  }
-}
-function sfxBell(delay) { // 港口钟声：非整数泛音衰减
-  if (!AC) return;
-  const t = AC.currentTime + delay;
-  [[392, 0.16], [392 * 2.7, 0.07], [392 * 5.4, 0.03]].forEach(([f, v]) => {
-    const o = AC.createOscillator(), g = AC.createGain();
-    o.type = 'sine'; o.frequency.value = f;
-    g.gain.setValueAtTime(v, t);
-    g.gain.exponentialRampToValueAtTime(0.001, t + 2.4);
-    o.connect(g); g.connect(master); o.start(t); o.stop(t + 2.5);
-  });
-}
-function sfxFreeze() {
-  if (!AC) return;
-  const t = AC.currentTime;
-  const o = AC.createOscillator(), g = AC.createGain();
-  o.type = 'sine';
-  o.frequency.setValueAtTime(900, t);
-  o.frequency.exponentialRampToValueAtTime(120, t + 0.5);
-  g.gain.setValueAtTime(0.1, t);
-  g.gain.exponentialRampToValueAtTime(0.001, t + 0.55);
-  o.connect(g); g.connect(master); o.start(); o.stop(t + 0.6);
-}
-function sfxSummon() { sfxSpit(); sfxSpit(); }
-function toggleMute() {
-  muted = !muted;
-  if (master) master.gain.value = muted ? 0 : 1;
-}
-
-/* ---------------- 状态流转 ---------------- */
-function startGame() {
-  audioInit();
-  if (AC && AC.state === 'suspended') AC.resume();
-  initTerrain();
-  enemies.length = 0; shots.length = 0; particles.length = 0; frostRings.length = 0;
-  G.score = 0; G.killCount = 0; G.wave = 0;
-  G.heat = G.heatMax; G.overcold = false; G.freeze = 0; G.siege = 0;
-  G.pulseCd = 0; G.damageDealt = 0; G.heatSpent = 0.0001;
-  G.warm = 0; G.newRecord = false; G.bossAnnounceT = 0;
-  sfxBossTrem(false);
-  G.state = 'wavebreak'; G.waveTimer = 4; G.nextWave = 1;
-}
-function startNextWave(early) {
-  const n = G.nextWave;
-  if (early) G.earlyCalled = true;
-  // 结算上一波完美守夜分
-  if (n > 1 && !G.waveContact && !early) G.score += 50;
-  spawnWave(n);
-  G.state = 'wave';
-  G.nextWave = n + 1;
-}
-function endWave() {
-  sfxBossTrem(false);
-  if (G.wave >= G.maxWave) { winGame(); return; }
-  G.state = 'wavebreak'; G.waveTimer = 15;
-}
-function winGame() {
-  G.state = 'victory';
-  sfxBossTrem(false);
-  sfxBell(0.2); sfxBell(1.1); sfxBell(2.0);
-  saveBest();
-}
-function loseGame(reason) {
-  G.state = 'defeat'; G.loseReason = reason;
-  sfxBossTrem(false);
-  beamOn(false, false);
-  saveBest();
-}
-function saveBest() {
-  if (G.score > G.bestScore) { G.bestScore = G.score; G.newRecord = true; }
-  if (G.wave > G.bestWave) G.bestWave = G.wave;
-  try { localStorage.setItem('frostport_best', JSON.stringify({ score: G.bestScore, wave: G.bestWave })); } catch (e) {}
-}
-
-/* ---------------- 更新主逻辑 ---------------- */
-let emaDt = 0.016;
-function update(dt) {
-  G.time += dt;
-  if (G.state === 'paused' || G.state === 'title') { updateParticles(dt); return; }
-  if (G.state === 'victory') {
-    G.warm = Math.min(1, G.warm + dt * 0.25);
-    updateTerrain(dt); updateParticles(dt); updateShots(dt);
-    return;
-  }
-  if (G.state === 'defeat') { updateParticles(dt); return; }
-
-  if (G.state === 'wavebreak') {
-    G.waveTimer -= dt;
-    updateBeam(dt);
-    updateTerrain(dt);
-    if (G.waveTimer <= 0) startNextWave(false);
-  } else if (G.state === 'wave') {
-    G.pulseCd = Math.max(0, G.pulseCd - dt);
-    updateBeam(dt);
-    updateEnemies(dt);
-    if (G.state !== 'wave') return;  // loseGame 可能已切换状态
-    updateShots(dt);
-    updateTerrain(dt);
-    // 一波清空且无排队 → 波结束
-    if (enemies.length === 0 && G.spawnQueue.length === 0) endWave();
-  }
-  updateParticles(dt);
-  // 寒潮逼近泛蓝：波进行中，剩余敌人越少越逼近（最后关头压迫感）
-  const targetBlue = G.state === 'wave' ? 0.25 + 0.4 * (1 - Math.min(1, enemies.length / 6)) : 0.08;
-  G.blueEdge += (targetBlue - G.blueEdge) * dt * 2;
-  if (G.overcold) G.blueEdge = Math.max(G.blueEdge, 0.45);
-  if (G.siege > 0.01) G.blueEdge = Math.max(G.blueEdge, 0.3 + G.siege * 0.5);
-  if (G.shakeT > 0) G.shakeT -= dt;
-  // 帧率自适应：粒子预算降级
-  if (emaDt > 0.022) snowTarget = 70; else snowTarget = 140;
-}
-
-/* ---------------- 渲染 ---------------- */
-// 预渲染小镇剪影（性能）
-let townLayer = null;
-function renderTown() {
-  townLayer = document.createElement('canvas');
-  townLayer.width = W; townLayer.height = GROUND_Y;
-  const c = townLayer.getContext('2d');
-  // 远山
-  c.fillStyle = '#0d1728';
-  c.beginPath(); c.moveTo(0, GROUND_Y);
-  for (let x = 0; x <= W; x += 40) c.lineTo(x, GROUND_Y - 60 - Math.sin(x * 0.013) * 34 - Math.sin(x * 0.041) * 14);
-  c.lineTo(W, GROUND_Y); c.fill();
-  // 小屋剪影
-  c.fillStyle = '#0a1220';
-  const houses = [[90, 30], [200, 24], [1050, 34], [1160, 26], [420, 20], [860, 22]];
-  for (const [hx, hw] of houses) {
-    const hh = hw * 0.8, hy = GROUND_Y - hh - 6;
-    c.fillRect(hx, hy, hw, hh + 6);
-    c.beginPath(); c.moveTo(hx - 5, hy); c.lineTo(hx + hw / 2, hy - hw * 0.55); c.lineTo(hx + hw + 5, hy); c.fill();
-    // 亮着的小窗（唯一的暖色呼应）
-    c.fillStyle = 'rgba(255,170,90,0.55)';
-    c.fillRect(hx + hw * 0.3, hy + hh * 0.4, 6, 7);
-    c.fillStyle = '#0a1220';
-  }
-  // 港口边缘（下方深色冰港）
-  c.fillStyle = '#050a14';
-  c.fillRect(0, GROUND_Y - 8, W, 8);
-}
-function drawSky() {
-  const g = ctx.createLinearGradient(0, 0, 0, GROUND_Y);
-  // 胜利时天色转暖（黎明）
-  const w = G.warm;
-  g.addColorStop(0, `rgb(${11 + w * 60},${22 + w * 50},${38 + w * 20})`);
-  g.addColorStop(1, `rgb(${18 + w * 110},${32 + w * 80},${58 - w * 5})`);
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, W, GROUND_Y);
-  if (townLayer) ctx.drawImage(townLayer, 0, 0);
-}
-function drawTerrain() {
-  for (let r = ROWS_TOP; r < terrain.length; r++) {
-    for (let c = 0; c < COLS; c++) {
-      const t = terrain[r][c];
-      const x = c * CELL, y = r * CELL;
-      // 底色冻土
-      ctx.fillStyle = '#131f30';
-      ctx.fillRect(x, y, CELL, CELL);
-      if (t.snow > 0.05) {
-        const s = Math.min(1, t.snow);
-        ctx.fillStyle = `rgba(${205 + s * 20 | 0},${218 + s * 15 | 0},${232 + s * 12 | 0},${s * 0.92 + 0.08})`;
-        ctx.fillRect(x, y, CELL, CELL);
-      }
-      if (t.water > 0.05) {
-        ctx.fillStyle = `rgba(28,55,88,${0.4 + t.water * 0.55})`;
-        ctx.fillRect(x, y, CELL, CELL);
-      }
-      if (t.ice > 0.3) {
-        // 冰面：更亮 + 高光噪点反光
-        ctx.fillStyle = `rgba(150,190,215,${t.ice * 0.7})`;
-        ctx.fillRect(x, y, CELL, CELL);
-        const h = (c * 7 + r * 13) % 5;
-        ctx.strokeStyle = 'rgba(235,248,255,0.55)';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(x + 4 + h * 4, y + 6 + h * 3);
-        ctx.lineTo(x + 12 + h * 4, y + 12 + h * 3);
-        ctx.stroke();
-        if (t.iceP > 0) { ctx.strokeStyle = 'rgba(180,220,250,0.5)'; ctx.strokeRect(x + 1.5, y + 1.5, CELL - 3, CELL - 3); }
-      }
-    }
-  }
-}
-function drawEnemies() {
-  for (const e of enemies) {
-    const b = ETYPES[e.type];
-    const wob = Math.sin(G.time * 4 + e.seed) * 3;
-    // 半透明雾团（三层）
-    for (let l = 0; l < 3; l++) {
-      const rr = e.r * (1.35 - l * 0.28) + wob * (l === 1 ? 1 : 0.4);
-      ctx.fillStyle = `rgba(${b.col},${0.16 + l * 0.1})`;
-      ctx.beginPath(); ctx.arc(e.x, e.y, rr, 0, TAU); ctx.fill();
-    }
-    // 冰晶核心（多边形旋转）
-    ctx.save();
-    ctx.translate(e.x, e.y);
-    ctx.rotate(G.time * 0.8 + e.seed);
-    ctx.strokeStyle = e.hitFlash > 0 ? 'rgba(255,255,255,0.95)' : 'rgba(170,215,240,0.85)';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    const cr = e.r * 0.42;
-    for (let k = 0; k < 6; k++) {
-      const a = k / 6 * TAU;
-      const jr = cr * (0.8 + 0.25 * Math.sin(G.time * 6 + k + e.seed));
-      k === 0 ? ctx.moveTo(Math.cos(a) * jr, Math.sin(a) * jr) : ctx.lineTo(Math.cos(a) * jr, Math.sin(a) * jr);
-    }
-    ctx.closePath(); ctx.stroke();
-    ctx.restore();
-    // 冰甲外壳
-    if (e.type === 'armor' && e.shell > 0) {
-      const sa = e.shell / e.maxShell;
-      ctx.strokeStyle = `rgba(200,235,255,${0.4 + sa * 0.55})`;
-      ctx.lineWidth = 4;
-      ctx.beginPath();
-      for (let k = 0; k <= 8; k++) {
-        const a = k / 8 * TAU, rr = e.r * 1.28;
-        k === 0 ? ctx.moveTo(e.x + Math.cos(a) * rr, e.y + Math.sin(a) * rr) : ctx.lineTo(e.x + Math.cos(a) * rr, e.y + Math.sin(a) * rr);
-      }
-      ctx.stroke();
-    }
-    // Boss 识别：环绕轨道冰晶
-    if (e.type === 'boss') {
-      for (let k = 0; k < 4; k++) {
-        const a = G.time * 1.4 + k / 4 * TAU;
-        const rr = e.r * 1.7;
-        ctx.fillStyle = 'rgba(200,230,250,0.8)';
-        ctx.beginPath();
-        ctx.arc(e.x + Math.cos(a) * rr, e.y + Math.sin(a) * rr * 0.5, 5, 0, TAU);
-        ctx.fill();
-      }
-    }
-    // 血条
-    const hpr = Math.max(0, e.hp / e.maxHp);
-    ctx.fillStyle = 'rgba(10,18,30,0.7)';
-    ctx.fillRect(e.x - e.r, e.y - e.r - 12, e.r * 2, 4);
-    ctx.fillStyle = hpr > 0.4 ? 'rgba(120,200,235,0.9)' : 'rgba(235,120,110,0.9)';
-    ctx.fillRect(e.x - e.r, e.y - e.r - 12, e.r * 2 * hpr, 4);
-    if (e.type === 'armor' && e.maxShell > 0) {
-      ctx.fillStyle = 'rgba(200,235,255,0.85)';
-      ctx.fillRect(e.x - e.r, e.y - e.r - 18, e.r * 2 * (e.shell / e.maxShell), 3);
-    }
-  }
-  // 寒雾弹
-  for (const s of shots) {
-    ctx.fillStyle = 'rgba(160,200,235,0.65)';
-    ctx.beginPath(); ctx.arc(s.x, s.y, s.r + 3, 0, TAU); ctx.fill();
-    ctx.fillStyle = 'rgba(220,240,255,0.9)';
-    ctx.beginPath(); ctx.arc(s.x, s.y, s.r - 2, 0, TAU); ctx.fill();
-  }
-  // 冻结/脉冲扩散环
-  for (const fr of frostRings) {
-    const a = 1 - fr.r / fr.maxR;
-    ctx.strokeStyle = fr.warm ? `rgba(255,190,120,${a * 0.8})` : `rgba(170,220,250,${a * 0.8})`;
-    ctx.lineWidth = fr.warm ? 6 : 10;
-    ctx.beginPath(); ctx.arc(fr.x, fr.y, fr.r, 0, TAU); ctx.stroke();
-  }
-}
-function drawLighthouse() {
-  // 光锥（先画，压在塔后）
-  if (beam.active || G.state !== 'defeat') {
-    const a = beam.angle || 0;
-    const cold = G.overcold;
-    const grd = ctx.createRadialGradient(LH.x, LH.y - 34, 10, LH.x, LH.y - 34, 400);
-    grd.addColorStop(0, cold ? 'rgba(150,80,60,0.30)' : 'rgba(255,190,110,0.30)');
-    grd.addColorStop(1, 'rgba(255,190,110,0)');
-    ctx.fillStyle = grd;
-    ctx.beginPath();
-    ctx.moveTo(LH.x, LH.y - 34);
-    ctx.arc(LH.x, LH.y - 34, 400, a - 0.34, a + 0.34);
-    ctx.closePath(); ctx.fill();
-  }
-  // 光束
-  if (beam.active) {
-    const cold = G.overcold;
-    ctx.lineCap = 'round';
-    ctx.strokeStyle = cold ? 'rgba(190,90,70,0.5)' : 'rgba(255,180,100,0.55)';
-    ctx.lineWidth = cold ? 5 : 11;
-    ctx.beginPath(); ctx.moveTo(LH.x, LH.y - 34); ctx.lineTo(beam.ex, beam.ey); ctx.stroke();
-    ctx.strokeStyle = cold ? 'rgba(230,140,110,0.85)' : 'rgba(255,235,190,0.95)';
-    ctx.lineWidth = cold ? 2 : 4;
-    ctx.beginPath(); ctx.moveTo(LH.x, LH.y - 34); ctx.lineTo(beam.ex, beam.ey); ctx.stroke();
-    ctx.lineCap = 'butt';
-  }
-  // 塔身：暖橙条纹（寒冷夜里唯一的暖色主体）
+const FNT=(s,w)=>`${w||600} ${s}px ui-monospace,"Cascadia Mono",Consolas,"PingFang SC","Microsoft YaHei",sans-serif`;
+let vg=null;
+function renderWorld(){
   ctx.save();
-  ctx.translate(LH.x, LH.y);
-  ctx.fillStyle = '#2a1d14';
-  ctx.beginPath(); ctx.moveTo(-26, 30); ctx.lineTo(-17, -30); ctx.lineTo(17, -30); ctx.lineTo(26, 30); ctx.closePath(); ctx.fill();
-  const stripes = ['#ffb347', '#e8e2d8', '#ff9c42', '#e8e2d8', '#ffb347'];
-  for (let i = 0; i < 5; i++) {
-    const y0 = 26 - i * 11;
-    const wTop = 20 - i * 1.6;
-    ctx.fillStyle = stripes[i];
-    ctx.fillRect(-wTop / 2 - (26 - 17) * ((26 - y0) / 60) * 0, 0, 0, 0);
-    ctx.beginPath();
-    const t0 = (30 - y0) / 60, t1 = (30 - (y0 - 11)) / 60;
-    const wA = 26 + (17 - 26) * t0, wB = 26 + (17 - 26) * t1;
-    ctx.moveTo(-wA, y0); ctx.lineTo(wA, y0); ctx.lineTo(wB, y0 - 11); ctx.lineTo(-wB, y0 - 11);
-    ctx.closePath(); ctx.fill();
+  if(shake>0)ctx.translate(rand(-shake,shake)*0.5,rand(-shake,shake)*0.5);
+  // 夜空
+  const sky=ctx.createLinearGradient(0,0,0,H);
+  sky.addColorStop(0,'#070d18');sky.addColorStop(0.5,'#0d1a2b');sky.addColorStop(1,'#12233a');
+  ctx.fillStyle=sky;ctx.fillRect(-20,-20,W+40,H+40);
+  for(const s of stars){
+    ctx.fillStyle=`rgba(210,225,245,${0.25+0.3*Math.abs(Math.sin(time*0.7+s.ph))})`;
+    ctx.fillRect(s.x,s.y,s.s,s.s);
   }
-  // 灯室
-  ctx.fillStyle = '#1a1410';
-  ctx.fillRect(-14, -44, 28, 14);
-  const glow = G.overcold ? 0.4 : 0.85 + Math.sin(G.time * 3) * 0.15;
-  ctx.fillStyle = `rgba(255,200,120,${glow})`;
-  ctx.fillRect(-9, -41, 18, 9);
-  // 冻结值可视化：塔身蓝霜
-  if (G.freeze > 2) {
-    ctx.strokeStyle = `rgba(150,210,250,${G.freeze / 100})`;
-    ctx.lineWidth = 5;
-    ctx.beginPath(); ctx.arc(0, -20, 42 + G.freeze * 0.08, 0, TAU); ctx.stroke();
+  // 月亮
+  ctx.fillStyle='rgba(214,228,242,0.08)';ctx.beginPath();ctx.arc(150,92,58,0,TAU);ctx.fill();
+  ctx.fillStyle='rgba(214,228,242,0.85)';ctx.beginPath();ctx.arc(150,92,24,0,TAU);ctx.fill();
+  ctx.fillStyle='#0d1a2b';ctx.beginPath();ctx.arc(160,84,20,0,TAU);ctx.fill();
+  // 地面（离屏缓存，脏格更新）
+  ctx.drawImage(gc,0,0);
+  // 水面波光（随机采样闪烁）
+  for(let k=0;k<30;k++){
+    const j=(Math.random()*N)|0;
+    if(water[j]>0.22){
+      const x=(j%COLS)*CELL,y=((j/COLS)|0)*CELL;
+      ctx.fillStyle=`rgba(190,225,250,${0.05+0.06*Math.abs(Math.sin(time*2+j))})`;
+      ctx.fillRect(x+2,y+CELL*0.4+Math.sin(time*1.5+j)*2,CELL-5,2);
+    }else if(ice[j]>0.3&&Math.random()<0.3){
+      const x=(j%COLS)*CELL,y=((j/COLS)|0)*CELL;
+      ctx.strokeStyle='rgba(230,245,255,0.1)';ctx.lineWidth=1;
+      ctx.beginPath();ctx.moveTo(x+3,y+CELL-3);ctx.lineTo(x+CELL-3,y+3);ctx.stroke();
+    }
   }
-  // 围困警示红圈
-  if (G.siege > 0.02) {
-    ctx.strokeStyle = `rgba(255,90,80,${0.3 + G.siege * 0.6})`;
-    ctx.lineWidth = 4;
-    ctx.beginPath(); ctx.arc(0, 0, LH.r + 10 + Math.sin(G.time * 8) * 4, 0, TAU); ctx.stroke();
+  drawHarbor();
+  drawTown();
+  drawWall();
+  for(const b of beasts)drawBeast(b);
+  drawLighthouse();
+  if(beamActive())drawBeam();
+  else{ // 待机的微弱灯晕
+    ctx.save();ctx.globalCompositeOperation='screen';
+    ctx.fillStyle='rgba(255,200,140,0.05)';
+    ctx.beginPath();ctx.moveTo(LAMP.x,LAMP.y);ctx.arc(LAMP.x,LAMP.y,90,aim-0.35,aim+0.35);ctx.closePath();ctx.fill();
+    ctx.restore();
+  }
+  drawParts();
+  // 飘雪
+  for(const p of snowParts){
+    ctx.fillStyle=`rgba(225,238,250,${p.layer?0.55:0.3})`;
+    ctx.beginPath();ctx.arc(p.x,p.y,p.s,0,TAU);ctx.fill();
+  }
+  // 暗角
+  if(!vg){
+    vg=ctx.createRadialGradient(W/2,H/2,H*0.42,W/2,H/2,H*0.85);
+    vg.addColorStop(0,'rgba(0,0,0,0)');vg.addColorStop(1,'rgba(2,5,10,0.55)');
+  }
+  ctx.fillStyle=vg;ctx.fillRect(0,0,W,H);
+  ctx.restore();
+}
+function drawHarbor(){
+  const c='#0b1524';
+  ctx.fillStyle=c;
+  ctx.fillRect(W-56,260,56,300); // 岸壁
+  ctx.fillRect(W-120,270,10,120); // 吊车立柱
+  ctx.beginPath();ctx.moveTo(W-115,282);ctx.lineTo(W-190,300);ctx.lineTo(W-186,308);ctx.lineTo(W-115,294);ctx.closePath();ctx.fill();
+  ctx.strokeStyle=c;ctx.lineWidth=2;
+  ctx.beginPath();ctx.moveTo(W-186,304);ctx.lineTo(W-186,360);ctx.stroke();
+  ctx.fillRect(W-196,360,20,14);
+  ctx.beginPath();ctx.moveTo(W-60,470);ctx.quadraticCurveTo(W-130,430,W-190,470);
+  ctx.lineTo(W-190,560);ctx.lineTo(W-60,560);ctx.closePath();ctx.fill(); // 船体
+  ctx.fillRect(W-140,330,4,150); // 桅杆
+}
+const HOUSES=[[486,470],[556,500],[718,472],[788,505],[612,538],[452,520]];
+function drawTown(){
+  let i=0;
+  for(const[hx,hy]of HOUSES){
+    ctx.fillStyle='#101a28';ctx.fillRect(hx,hy,52,36);
+    ctx.fillStyle='#0b1420';
+    ctx.beginPath();ctx.moveTo(hx-6,hy);ctx.lineTo(hx+26,hy-18);ctx.lineTo(hx+58,hy);ctx.closePath();ctx.fill();
+    ctx.fillStyle=`rgba(255,179,107,${0.4+0.2*Math.sin(time*2.3+i*1.7)})`;
+    ctx.fillRect(hx+12,hy+12,8,10);ctx.fillRect(hx+32,hy+12,8,10);
+    i++;
+  }
+}
+function drawWall(){
+  ctx.save();ctx.translate(LH.x,LH.y);
+  if(!wallDown&&wallHp>0){
+    const frac=wallHp/wallMax,segs=26;
+    ctx.strokeStyle=rgba(mix3([58,72,92],[130,150,172],frac),0.9);
+    ctx.lineWidth=6;
+    for(let i=0;i<segs;i++){
+      const a0=i/segs*TAU;
+      ctx.beginPath();ctx.arc(0,0,WALL_R,a0,a0+TAU/segs*0.62);ctx.stroke();
+    }
+    if(frac<0.6){
+      ctx.strokeStyle=`rgba(20,28,40,${0.8-frac})`;ctx.lineWidth=2;
+      for(const a of CRACKS){
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(a)*WALL_R-4,Math.sin(a)*WALL_R);
+        ctx.lineTo(Math.cos(a)*WALL_R+3,Math.sin(a)*WALL_R+4);
+        ctx.lineTo(Math.cos(a)*(WALL_R+7),Math.sin(a)*(WALL_R-3));
+        ctx.stroke();
+      }
+    }
+  }else{ // 残垣
+    ctx.strokeStyle='rgba(60,74,92,0.7)';ctx.lineWidth=5;
+    for(let i=0;i<10;i++){
+      const a0=i/10*TAU+0.2;
+      ctx.beginPath();ctx.arc(0,0,WALL_R,a0,a0+0.12);ctx.stroke();
+    }
   }
   ctx.restore();
 }
-function drawParticles() {
-  for (const p of particles) {
-    const a = p.life / p.maxLife;
-    if (p.type === 'steam') ctx.fillStyle = `rgba(235,245,252,${a * 0.55})`;
-    else if (p.type === 'melt') ctx.fillStyle = `rgba(180,215,240,${a * 0.8})`;
-    else ctx.fillStyle = `rgba(220,240,255,${a * 0.9})`;
-    ctx.beginPath(); ctx.arc(p.x, p.y, p.size * (0.5 + a * 0.5), 0, TAU); ctx.fill();
+function drawLighthouse(){
+  const x=LH.x,yb=LH.y;
+  // 塔身
+  ctx.beginPath();ctx.moveTo(x-22,yb);ctx.lineTo(x-15,yb-52);ctx.lineTo(x+15,yb-52);ctx.lineTo(x+22,yb);ctx.closePath();
+  ctx.fillStyle='#2a3448';ctx.fill();
+  ctx.fillStyle='#232c3d';
+  ctx.fillRect(x-19,yb-34,38,8);ctx.fillRect(x-17,yb-16,34,8);
+  ctx.fillStyle='#dce6f0';ctx.fillRect(x-16,yb-52,32,4); // 积雪檐
+  if(ohT>0){ // 过热泛红
+    ctx.fillStyle=`rgba(255,80,50,${0.15+0.12*Math.sin(time*14)})`;
+    ctx.beginPath();ctx.moveTo(x-22,yb);ctx.lineTo(x-15,yb-52);ctx.lineTo(x+15,yb-52);ctx.lineTo(x+22,yb);ctx.closePath();ctx.fill();
   }
-  // 飘雪
-  ctx.fillStyle = 'rgba(230,240,250,0.7)';
-  for (const s of snowflakes) {
-    ctx.beginPath(); ctx.arc(s.x, s.y, s.size, 0, TAU); ctx.fill();
-  }
+  ctx.fillStyle='#3a4658';ctx.fillRect(x-19,yb-58,38,6); // 平台
+  // 灯室
+  ctx.fillStyle='rgba(255,190,120,0.22)';ctx.fillRect(x-12,yb-74,24,16);
+  // 旋转反射器
+  ctx.save();ctx.translate(x,yb-66);ctx.rotate(aim);
+  ctx.fillStyle=ohT>0?'#ff9a70':'#ffd9a0';
+  ctx.beginPath();ctx.moveTo(0,0);ctx.lineTo(9,-4);ctx.lineTo(9,4);ctx.closePath();ctx.fill();
+  ctx.restore();
+  ctx.fillStyle='#1a2331';
+  ctx.beginPath();ctx.moveTo(x-14,yb-74);ctx.lineTo(x,yb-86);ctx.lineTo(x+14,yb-74);ctx.closePath();ctx.fill();
+  // 灯头光晕
+  ctx.fillStyle=`rgba(255,205,150,${0.25+0.08*Math.sin(time*6)})`;
+  ctx.beginPath();ctx.arc(x,yb-66,7,0,TAU);ctx.fill();
 }
-function drawHUD() {
-  ctx.textBaseline = 'middle';
-  // 顶部：波次 / 分数
-  ctx.font = '16px ui-monospace, Consolas, monospace';
-  ctx.textAlign = 'left';
-  ctx.fillStyle = 'rgba(200,220,240,0.9)';
-  ctx.fillText(`第 ${Math.max(1, G.wave || G.nextWave || 1)} / ${G.maxWave} 波`, 24, 26);
-  ctx.fillText(`得分 ${G.score}`, 24, 50);
-  ctx.textAlign = 'right';
-  ctx.fillStyle = 'rgba(160,185,210,0.8)';
-  ctx.fillText(`最高 ${G.bestScore}`, W - 24, 26);
-  ctx.fillText(muted ? '静音 [M]' : '声音 [M]', W - 24, 50);
-  // 热度条（中央）：暖橙，过冷时转暗蓝
-  const bw = 300, bx = W / 2 - bw / 2, by = 18;
-  ctx.fillStyle = 'rgba(8,14,24,0.75)';
-  ctx.fillRect(bx - 3, by - 3, bw + 6, 22);
-  const hr = G.heat / G.heatMax;
-  ctx.fillStyle = G.overcold ? '#4a6f9a' : (hr > 0.35 ? '#ffb347' : '#e8703a');
-  ctx.fillRect(bx, by, bw * hr, 16);
-  ctx.strokeStyle = 'rgba(200,225,250,0.5)'; ctx.lineWidth = 1;
-  ctx.strokeRect(bx - 3.5, by - 3.5, bw + 7, 23);
-  ctx.fillStyle = G.overcold ? '#9fc4e8' : '#2a1d10';
-  ctx.textAlign = 'center'; ctx.font = 'bold 12px ui-monospace, Consolas, monospace';
-  ctx.fillText(G.overcold ? '过冷 · 伤害减半 · 炉心回温中' : '炉心热度', W / 2, by + 8);
-  // 冻结值条（有值时出现）
-  if (G.freeze > 1) {
-    ctx.fillStyle = 'rgba(8,14,24,0.75)';
-    ctx.fillRect(bx - 3, by + 24, bw + 6, 10);
-    ctx.fillStyle = 'rgba(120,190,240,0.85)';
-    ctx.fillRect(bx, by + 27, bw * (G.freeze / G.freezeMax), 4);
-    ctx.fillStyle = '#9fd0f0'; ctx.font = '11px ui-monospace, Consolas, monospace';
-    ctx.fillText('寒雾冻结', W / 2, by + 42);
+function drawBeam(){
+  const lx=LAMP.x,ly=LAMP.y,half=beamHalf();
+  const flick=0.85+Math.sin(time*40)*0.06+Math.random()*0.05;
+  ctx.save();ctx.globalCompositeOperation='screen';
+  const gr=ctx.createRadialGradient(lx,ly,6,lx,ly,range);
+  if(mode==='focus'){
+    gr.addColorStop(0,`rgba(255,205,145,${0.55*flick})`);
+    gr.addColorStop(0.6,`rgba(255,140,70,${0.16*flick})`);
+    gr.addColorStop(1,'rgba(255,120,60,0)');
+  }else{
+    gr.addColorStop(0,`rgba(255,205,150,${0.3*flick})`);
+    gr.addColorStop(1,'rgba(255,170,110,0)');
   }
-  // 回温脉冲冷却
-  const pr = 1 - G.pulseCd / G.pulseCdMax;
-  ctx.font = '13px ui-monospace, Consolas, monospace';
-  ctx.fillStyle = pr >= 1 ? 'rgba(255,190,110,0.95)' : 'rgba(140,170,200,0.7)';
-  ctx.textAlign = 'center';
-  ctx.fillText(pr >= 1 ? '[空格] 回温脉冲 就绪' : `回温脉冲 冷却 ${G.pulseCd.toFixed(1)}s`, W / 2, H - 22);
-  // 围困警告
-  if (G.siege > 0.02) {
-    ctx.font = 'bold 22px ui-monospace, Consolas, monospace';
-    ctx.fillStyle = `rgba(255,110,95,${0.6 + Math.sin(G.time * 10) * 0.35})`;
-    ctx.fillText('⚠ 灯塔正被围困！', W / 2, 90);
-    ctx.font = '14px ui-monospace, Consolas, monospace';
-    ctx.fillText(`冻结倒计时 ${((1 - G.siege) * 5).toFixed(1)}s`, W / 2, 116);
+  ctx.beginPath();ctx.moveTo(lx,ly);ctx.arc(lx,ly,range,aim-half,aim+half);ctx.closePath();
+  ctx.fillStyle=gr;ctx.fill();
+  if(mode==='focus'){
+    ctx.strokeStyle=`rgba(255,240,215,${0.85*flick})`;ctx.lineWidth=3.5;
+    ctx.beginPath();ctx.moveTo(lx,ly);ctx.lineTo(lx+Math.cos(aim)*range,ly+Math.sin(aim)*range);ctx.stroke();
+    ctx.strokeStyle='rgba(255,255,250,0.9)';ctx.lineWidth=1.4;ctx.stroke();
   }
-  // 波间倒计时
-  if (G.state === 'wavebreak') {
-    ctx.font = 'bold 20px Georgia, serif';
-    ctx.fillStyle = 'rgba(220,235,250,0.9)';
-    ctx.fillText(`下一波寒潮 ${G.nextWave} —— ${Math.ceil(G.waveTimer)} 秒`, W / 2, 140);
-    ctx.font = '14px ui-monospace, Consolas, monospace';
-    ctx.fillStyle = 'rgba(255,190,110,0.9)';
-    ctx.fillText('按 [R] 提前召唤 · 本波得分 +20%', W / 2, 166);
-  }
-  // Boss 登场宣言（标志性时刻）
-  if (G.bossAnnounceT > 0) {
-    const a = Math.min(1, G.bossAnnounceT / 1.2);
-    ctx.font = 'bold 44px Georgia, serif';
-    ctx.fillStyle = `rgba(190,220,250,${a})`;
-    ctx.textAlign = 'center';
-    ctx.fillText('霜雾之母 苏醒', W / 2, 200);
-  }
-  // 寒潮逼近：屏幕边缘泛蓝
-  if (G.blueEdge > 0.02) {
-    const g = ctx.createRadialGradient(W / 2, H / 2, H * 0.42, W / 2, H / 2, H * 0.78);
-    g.addColorStop(0, 'rgba(70,130,200,0)');
-    g.addColorStop(1, `rgba(70,130,200,${G.blueEdge * 0.5})`);
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, W, H);
-  }
-  // 准星
-  ctx.strokeStyle = 'rgba(255,200,130,0.9)';
-  ctx.lineWidth = 1.5;
-  ctx.beginPath(); ctx.arc(mouse.x, mouse.y, 9, 0, TAU); ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(mouse.x - 14, mouse.y); ctx.lineTo(mouse.x - 5, mouse.y);
-  ctx.moveTo(mouse.x + 5, mouse.y); ctx.lineTo(mouse.x + 14, mouse.y);
-  ctx.moveTo(mouse.x, mouse.y - 14); ctx.lineTo(mouse.x, mouse.y - 5);
-  ctx.moveTo(mouse.x, mouse.y + 5); ctx.lineTo(mouse.x, mouse.y + 14);
-  ctx.stroke();
+  ctx.restore();
 }
-function drawTitle() {
-  drawSky(); drawTerrain(); drawLighthouse(); drawParticles();
-  ctx.fillStyle = 'rgba(5,10,20,0.55)';
-  ctx.fillRect(0, 0, W, H);
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.font = 'bold 64px Georgia, serif';
-  ctx.fillStyle = '#f0d9b0';
-  ctx.fillText('霜 港 守 夜', W / 2, 190);
-  ctx.font = '18px Georgia, serif';
-  ctx.fillStyle = 'rgba(190,215,240,0.9)';
-  ctx.fillText('暴风雪封港，雾兽随寒潮袭来——守住灯塔，直到黎明', W / 2, 244);
-  ctx.font = '15px ui-monospace, Consolas, monospace';
-  ctx.fillStyle = 'rgba(200,220,245,0.85)';
-  const tips = [
-    '鼠标移动 —— 控制光束朝向　　左键按住 —— 高热光束（耗热度，照雪可融出冰面改道）',
-    '右键点击 —— 定点融雪（小额耗热）　　空格 —— 回温脉冲 AOE（冷却 20s）',
-    '热度耗尽进入过冷：伤害减半　　被围困 5 秒或寒雾冻结即败　　共 8 波，[P] 暂停 [M] 静音',
-  ];
-  tips.forEach((t, i) => ctx.fillText(t, W / 2, 320 + i * 32));
-  ctx.font = 'bold 22px Georgia, serif';
-  ctx.fillStyle = `rgba(255,200,130,${0.7 + Math.sin(G.time * 3) * 0.3})`;
-  ctx.fillText('点击任意处 开始守夜', W / 2, 470);
-  if (G.bestScore > 0) {
-    ctx.font = '15px ui-monospace, Consolas, monospace';
-    ctx.fillStyle = 'rgba(160,185,210,0.8)';
-    ctx.fillText(`最高分 ${G.bestScore} · 最远波次 ${G.bestWave}`, W / 2, 520);
-  }
-  ctx.font = '13px ui-monospace, Consolas, monospace';
-  ctx.fillStyle = 'rgba(120,145,175,0.6)';
-  ctx.fillText('冰面会让雾兽滑行偏移——雕刻地形，让兽群自乱阵脚', W / 2, 640);
-}
-function drawEndPanel() {
-  const win = G.state === 'victory';
-  // 胜利：暖色黎明已由 G.warm 渐变叠加
-  ctx.fillStyle = win ? 'rgba(20,14,8,0.5)' : 'rgba(5,10,20,0.72)';
-  ctx.fillRect(0, 0, W, H);
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.font = 'bold 52px Georgia, serif';
-  ctx.fillStyle = win ? '#f5dcae' : '#a8bed8';
-  ctx.fillText(win ? '黎 明 已 至' : '灯 塔 熄 灭', W / 2, 210);
-  ctx.font = '17px Georgia, serif';
-  ctx.fillStyle = 'rgba(200,220,240,0.9)';
-  ctx.fillText(win ? '港口钟声响起，雾兽在暖光中消散。小镇守住了。' : G.loseReason, W / 2, 262);
-  ctx.font = '18px ui-monospace, Consolas, monospace';
-  const eff = (G.damageDealt / G.heatSpent).toFixed(2);
-  const lines = [
-    `最终得分　${G.score}${G.newRecord ? '　★ 新纪录' : ''}`,
-    `抵达波次　${G.wave} / ${G.maxWave}　　融化雾兽　${G.killCount}`,
-    `热效率　　${eff}（伤害 / 耗热）`,
-    `最高分　　${G.bestScore}　·　最远波次　${G.bestWave}`,
-  ];
-  lines.forEach((t, i) => {
-    ctx.fillStyle = i === 0 ? '#ffd9a0' : 'rgba(205,225,245,0.9)';
-    ctx.fillText(t, W / 2, 330 + i * 38);
-  });
-  ctx.font = 'bold 20px Georgia, serif';
-  ctx.fillStyle = `rgba(255,200,130,${0.7 + Math.sin(G.time * 3) * 0.3})`;
-  ctx.fillText('按 [R] 再次守夜', W / 2, 530);
-}
-function render() {
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  // 脉冲震屏
-  if (G.shakeT > 0) {
-    const s = G.shakeT * 8;
-    ctx.translate((Math.random() - 0.5) * s, (Math.random() - 0.5) * s);
-  }
-  if (G.state === 'title') { drawTitle(); return; }
-  drawSky();
-  drawTerrain();
-  drawEnemies();
-  drawLighthouse();
-  drawParticles();
-  // 胜利暖色叠加
-  if (G.warm > 0) {
-    ctx.fillStyle = `rgba(255,190,110,${G.warm * 0.14})`;
-    ctx.fillRect(0, 0, W, H);
-  }
-  drawHUD();
-  if (G.state === 'victory' || G.state === 'defeat') drawEndPanel();
-  if (G.state === 'paused') {
-    ctx.fillStyle = 'rgba(5,10,20,0.6)';
-    ctx.fillRect(0, 0, W, H);
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.font = 'bold 40px Georgia, serif';
-    ctx.fillStyle = '#d8e6f5';
-    ctx.fillText('暂 停', W / 2, H / 2 - 10);
-    ctx.font = '15px ui-monospace, Consolas, monospace';
-    ctx.fillStyle = 'rgba(180,200,225,0.8)';
-    ctx.fillText('按 [P] 继续', W / 2, H / 2 + 34);
-  }
-}
-
-/* ---------------- 输入事件 ---------------- */
-function canvasXY(evt) {
-  const r = cv.getBoundingClientRect();
-  return { x: (evt.clientX - r.left) * W / r.width, y: (evt.clientY - r.top) * H / r.height };
-}
-cv.addEventListener('mousemove', e => { const p = canvasXY(e); mouse.x = p.x; mouse.y = p.y; });
-cv.addEventListener('mousedown', e => {
-  if (e.button === 0) mouse.down = true;
-  if (e.button === 2) {
-    // 右键定点融雪：小额耗热，雕刻冰面的手动工具
-    if ((G.state === 'wave' || G.state === 'wavebreak') && G.heat >= 4) {
-      G.heat -= 4; G.heatSpent += 4;
-      meltGround(mouse.x, mouse.y, 52, 8, 0.05);
-      meltGround(mouse.x, mouse.y, 52, 8, 0.05);
-      burstParticles(mouse.x, mouse.y, 'steam', 5);
-      sfxBubble();
+function drawBeast(b){
+  const T=TYPES[b.type],w1=1+0.12*Math.sin(time*5+b.seed),r=b.r*w1;
+  const c=mix3([150,185,205],[255,140,70],b.heatVis);
+  const grd=ctx.createRadialGradient(b.x,b.y,1,b.x,b.y,r);
+  grd.addColorStop(0,`rgba(230,245,255,${0.7-b.heatVis*0.2})`);
+  grd.addColorStop(0.45,rgba(c,0.5));
+  grd.addColorStop(1,rgba(c,0));
+  ctx.fillStyle=grd;ctx.beginPath();ctx.arc(b.x,b.y,r,0,TAU);ctx.fill();
+  if(b.type==='wind'){ // 疾风拖尾
+    const a=Math.atan2(b.ty-b.y,b.tx-b.x);
+    ctx.strokeStyle=rgba(c,0.3);ctx.lineWidth=2;
+    for(let k=-1;k<=1;k+=2){
+      ctx.beginPath();ctx.moveTo(b.x,b.y);
+      ctx.lineTo(b.x-Math.cos(a)*r*2.2+Math.cos(a+Math.PI/2)*k*r*0.5,b.y-Math.sin(a)*r*2.2+Math.sin(a+Math.PI/2)*k*r*0.5);
+      ctx.stroke();
     }
   }
-});
-window.addEventListener('mouseup', e => { if (e.button === 0) mouse.down = false; });
-cv.addEventListener('contextmenu', e => e.preventDefault());
-cv.addEventListener('click', () => { if (G.state === 'title') startGame(); });
-window.addEventListener('keydown', e => {
-  keys[e.code] = true;
-  if (e.code === 'Space') {
-    e.preventDefault();
-    firePulse();
+  if(b.armor>0){ // 冰甲
+    ctx.strokeStyle=`rgba(191,225,242,${0.4+0.5*(b.armor/b.maxArmor)})`;ctx.lineWidth=3;
+    ctx.beginPath();
+    for(let k=0;k<=7;k++){
+      const a=k/7*TAU+b.seed;
+      const px=b.x+Math.cos(a)*r*1.2,py=b.y+Math.sin(a)*r*1.2;
+      k===0?ctx.moveTo(px,py):ctx.lineTo(px,py);
+    }
+    ctx.stroke();
   }
-  if (e.code === 'KeyM') toggleMute();
-  if (e.code === 'KeyP') {
-    if (G.state === 'paused') { G.state = G.prevState; }
-    else if (G.state === 'wave' || G.state === 'wavebreak') { G.prevState = G.state; G.state = 'paused'; }
+  if(b.type==='boss'){ // 寒潮光环与冷脉
+    ctx.strokeStyle=`rgba(160,200,230,${0.12+0.05*Math.sin(time*2)})`;ctx.lineWidth=10;
+    ctx.beginPath();ctx.arc(b.x,b.y,r*3.4,0,TAU);ctx.stroke();
+    if(b.pulse<1){
+      ctx.strokeStyle=`rgba(200,230,250,${0.5*(1-b.pulse)})`;ctx.lineWidth=3;
+      ctx.beginPath();ctx.arc(b.x,b.y,20+b.pulse*140,0,TAU);ctx.stroke();
+    }
+    ctx.fillStyle='rgba(200,230,248,0.7)';
+    for(let k=0;k<6;k++){
+      const a=k/6*TAU+time*0.4;
+      const px=b.x+Math.cos(a)*r*0.85,py=b.y+Math.sin(a)*r*0.85;
+      ctx.beginPath();ctx.moveTo(px,py);ctx.lineTo(px+Math.cos(a)*10,py+Math.sin(a)*10);ctx.lineTo(px+Math.cos(a+0.3)*6,py+Math.sin(a+0.3)*6);ctx.closePath();ctx.fill();
+    }
   }
-  if (e.code === 'KeyR') {
-    if (G.state === 'wavebreak') startNextWave(true);        // 提前召唤
-    else if (G.state === 'victory' || G.state === 'defeat') startGame();
+  if(b.hp<b.maxHp){ // 血条 / 甲条
+    const bw=b.r*2;
+    ctx.fillStyle='rgba(10,20,32,0.75)';ctx.fillRect(b.x-bw/2,b.y-b.r-10,bw,3);
+    ctx.fillStyle='#ffb36b';ctx.fillRect(b.x-bw/2,b.y-b.r-10,bw*clamp(b.hp/b.maxHp,0,1),3);
+    if(b.maxArmor>0&&b.armor>0){
+      ctx.fillStyle='#9fd4ee';ctx.fillRect(b.x-bw/2,b.y-b.r-14,bw*clamp(b.armor/b.maxArmor,0,1),2.5);
+    }
   }
-});
-window.addEventListener('keyup', e => { keys[e.code] = false; });
-// 长按空格只触发一次
-window.addEventListener('keydown', e => { if (e.code === 'Space' && e.repeat) e.preventDefault(); }, true);
-
-/* ---------------- 主循环（delta-time，帧率无关） ---------------- */
-initTerrain();
-renderTown();
-let last = performance.now();
-function loop(now) {
-  const dt = Math.min(0.05, (now - last) / 1000);
-  last = now;
-  emaDt = emaDt * 0.95 + dt * 0.05;
-  if (G.state !== 'paused') update(dt);
-  render();
-  requestAnimationFrame(loop);
 }
-requestAnimationFrame(loop);
+function drawParts(){
+  for(const p of parts){
+    const lr=p.life/p.max;
+    if(p.t==='pf'){
+      ctx.fillStyle=rgba(p.col,0.32*lr);
+      ctx.beginPath();ctx.arc(p.x,p.y,p.r*(1.6-lr*0.6),0,TAU);ctx.fill();
+    }else if(p.t==='sp'){
+      ctx.fillStyle=`rgba(255,190,120,${lr})`;
+      ctx.fillRect(p.x,p.y,2.5,2.5);
+    }else if(p.t==='st'){
+      ctx.fillStyle=`rgba(230,240,250,${0.16*(p.life/p.max)})`;
+      ctx.beginPath();ctx.arc(p.x,p.y,p.r*(1.8-p.life/p.max),0,TAU);ctx.fill();
+    }else if(p.t==='rp'){
+      ctx.strokeStyle=`rgba(185,225,248,${0.3*lr})`;ctx.lineWidth=1.2;
+      ctx.beginPath();ctx.arc(p.x,p.y,p.r,0,TAU);ctx.stroke();
+    }else if(p.t==='tx'){
+      ctx.font=FNT(15,700);ctx.textAlign='center';
+      ctx.fillStyle=rgba([255,217,160],0)===undefined?'#fff':p.col;
+      ctx.globalAlpha=clamp(lr*1.4,0,1);
+      ctx.fillText(p.s,p.x,p.y);
+      ctx.globalAlpha=1;ctx.textAlign='left';
+    }
+  }
+}
+/* ================= HUD ================= */
+function drawHUD(){
+  ctx.textAlign='left';
+  ctx.font=FNT(18,700);ctx.fillStyle='#e8eef4';
+  ctx.fillText(`第 ${wave} 波${endless?' · 无尽':''}`,20,30);
+  ctx.font=FNT(15);ctx.fillStyle='#b9c8d8';
+  ctx.fillText(`得分 ${fmt(score)}`,20,54);
+  if(combo>=2){
+    ctx.font=FNT(16,700);ctx.fillStyle='#ffb36b';
+    ctx.fillText(`连击 ×${combo}`,20,78);
+  }
+  // 气温
+  ctx.textAlign='right';
+  ctx.font=FNT(16,700);
+  ctx.fillStyle=tempWarn>0&&Math.sin(time*10)>0?'#ff8a6a':'#b9c8d8';
+  ctx.fillText(`气温 ${-(4+tempLv*3)}°C`,W-20,30);
+  if(tempWarn>0){ctx.font=FNT(13);ctx.fillStyle='#ff8a6a';ctx.fillText('寒潮加深 · 复冻加速',W-20,50);}
+  ctx.font=FNT(12);ctx.fillStyle='#71828f';
+  ctx.fillText(`P 暂停 · R 重开 · ${muted?'已静音 (M)':'M 静音'}`,W-20,70);
+  // 热度条
+  const bw=280,bx=W/2-bw/2,by=H-42,ratio=heat/heatMax;
+  ctx.textAlign='left';
+  ctx.font=FNT(12);ctx.fillStyle='#9fb0c0';
+  ctx.fillText('热度',bx,by-6);
+  ctx.fillStyle='rgba(10,20,32,0.72)';rr(bx,by,bw,16,7);ctx.fill();
+  const hc=mix3([95,168,216],mix3([255,179,107],[255,90,60,],clamp((ratio-0.6)/0.4,0,1)),clamp(ratio/0.6,0,1));
+  ctx.fillStyle=rgba(hc,1);rr(bx+2,by+2,Math.max(4,(bw-4)*ratio),12,5);ctx.fill();
+  if(ohT>0){
+    ctx.strokeStyle=`rgba(255,90,60,${0.6+0.4*Math.sin(time*12)})`;ctx.lineWidth=2;
+    rr(bx,by,bw,16,7);ctx.stroke();
+    ctx.font=FNT(13,700);ctx.fillStyle='#ff8a6a';
+    ctx.fillText(`过热！强制冷却 ${ohT.toFixed(1)}s`,bx+bw+12,by+13);
+  }
+  // 防护墙
+  const wx=20,wy=H-42,ww=180;
+  ctx.font=FNT(12);ctx.fillStyle='#9fb0c0';
+  ctx.fillText(wallDown?'防护墙 已破碎':'防护墙',wx,wy-6);
+  ctx.fillStyle='rgba(10,20,32,0.72)';rr(wx,wy,ww,14,6);ctx.fill();
+  ctx.fillStyle=wallDown?'rgba(90,100,110,0.6)':rgba(mix3([255,120,90],[127,147,168],wallHp/wallMax),1);
+  rr(wx+2,wy+2,Math.max(3,(ww-4)*(wallDown?0:wallHp/wallMax)),10,4);ctx.fill();
+  // 模式
+  ctx.textAlign='right';
+  ctx.font=FNT(15,700);ctx.fillStyle=mode==='focus'?'#ffd9a0':'#9fd4ee';
+  ctx.fillText(mode==='focus'?'聚束 · 窄而热':'散照 · 宽而温',W-20,H-28);
+  ctx.font=FNT(12);ctx.fillStyle='#71828f';
+  ctx.fillText('右键 / 空格 切换',W-20,H-10);
+  ctx.textAlign='left';
+  // 波次横幅
+  if(bannerT>0&&state==='playing'){
+    const a=clamp(bannerT,0,1);
+    ctx.globalAlpha=a;ctx.textAlign='center';
+    const boss=wave>=12&&wave%12===0;
+    ctx.font=FNT(46,800);ctx.fillStyle=boss?'#ff9a70':'#e8eef4';
+    ctx.fillText(`第 ${wave} 波`,W/2,H/2-60);
+    ctx.font=FNT(18);ctx.fillStyle=boss?'#ffb36b':'#b9c8d8';
+    ctx.fillText(boss?'—— 寒潮巨兽 自港口逼近 ——':'雾兽自港口逼近',W/2,H/2-28);
+    ctx.globalAlpha=1;ctx.textAlign='left';
+  }
+}
+/* ================= 覆盖层与按钮 ================= */
+let uiBtns=[];
+function btn(x,y,w,h,label,cb,accent){
+  uiBtns.push({x,y,w,h,cb});
+  const hov=mIn&&mx>=x&&mx<=x+w&&my>=y&&my<=y+h;
+  ctx.fillStyle=hov?(accent?'rgba(255,179,107,0.22)':'rgba(60,84,110,0.85)'):'rgba(24,38,56,0.9)';
+  rr(x,y,w,h,9);ctx.fill();
+  ctx.strokeStyle=hov?(accent?'#ffb36b':'#9fc4d8'):'rgba(110,140,170,0.5)';
+  ctx.lineWidth=1.5;rr(x,y,w,h,9);ctx.stroke();
+  ctx.font=FNT(17,700);ctx.textAlign='center';
+  ctx.fillStyle=hov?(accent?'#ffd9a0':'#eef4fa'):'#c6d4e2';
+  ctx.fillText(label,x+w/2,y+h/2+6);
+  ctx.textAlign='left';
+}
+function dim(a){ctx.fillStyle=`rgba(4,8,14,${a})`;ctx.fillRect(0,0,W,H);}
+function drawTitle(){
+  dim(0.5);
+  ctx.textAlign='center';
+  ctx.font=FNT(60,800);ctx.fillStyle='#e8eef4';
+  ctx.fillText('守 夜 灯 塔',W/2,208);
+  ctx.font=FNT(17);ctx.fillStyle='#b9c8d8';
+  ctx.fillText('暴风雪封港之夜 · 融雪改道 · 抵御一波比一波冷冽的雾兽',W/2,248);
+  ctx.font=FNT(14);ctx.fillStyle='#ffb36b';
+  ctx.fillText('—— 守夜者记录 ——',W/2,320);
+  ctx.font=FNT(15);ctx.fillStyle='#c6d4e2';
+  ctx.fillText(`最高波次 ${rec.wave||'—'}    最高分 ${rec.score?fmt(rec.score):'—'}    最快通关 ${rec.win?rec.win.toFixed(0)+' 秒':'—'}`,W/2,350);
+  btn(W/2-120,420,240,52,'开始守夜',()=>{tutSeen?startGame():(tutStep=0,state='tutorial');},true);
+  btn(W/2-120,488,240,44,'查看引导',()=>{tutStep=0;state='tutorial';});
+  ctx.font=FNT(13);ctx.fillStyle='#71828f';
+  ctx.fillText('鼠标瞄准 · 左键光束 · 右键/空格 换模式 · P 暂停 · R 重开 · M 静音',W/2,590);
+  ctx.textAlign='left';
+}
+const TUT=[
+  {t:'瞄准与光束',d:'移动鼠标旋转灯头，按住左键射出热光束——灼烧雾兽，融它脚下的积雪。'},
+  {t:'融雪改道',d:'光束融雪成水洼，雾兽绕行并被减速；水洼随后结成冰面，让部分雾兽加速——上波的优势地形可能反噬。'},
+  {t:'控温与切换',d:'右键/空格切换：聚束窄而热（高伤·快融雪），散照宽而温（范围减速）。热度满了会强制熄火冷却，注意节奏。'},
+];
+function drawTutorial(){
+  dim(0.72);
+  const c=TUT[tutStep];
+  ctx.textAlign='center';
+  ctx.font=FNT(13);ctx.fillStyle='#ffb36b';
+  ctx.fillText(`引导 ${tutStep+1} / 3`,W/2,180);
+  ctx.font=FNT(34,800);ctx.fillStyle='#e8eef4';
+  ctx.fillText(c.t,W/2,224);
+  ctx.font=FNT(16);ctx.fillStyle='#c6d4e2';
+  // 手动折行
+  const words=c.d;let line='',y=268;
+  for(const ch of words){
+    if(ctx.measureText(line+ch).width>620){ctx.fillText(line,W/2,y);y+=26;line=ch;}
+    else line+=ch;
+  }
+  ctx.fillText(line,W/2,y);
+  // 简图
+  const gx=W/2,gy=430;
+  ctx.save();
+  if(tutStep===0){
+    ctx.fillStyle='#3a4658';ctx.fillRect(gx-10,gy,20,44);
+    ctx.strokeStyle='rgba(255,200,140,0.8)';ctx.lineWidth=4;
+    ctx.beginPath();ctx.moveTo(gx,gy);ctx.lineTo(gx+120,gy-50);ctx.stroke();
+    ctx.fillStyle='#9fd4ee';ctx.beginPath();ctx.arc(gx+150,gy-64,7,0,TAU);ctx.fill();
+    ctx.font=FNT(13);ctx.fillText('光束',gx+90,gy-70);
+  }else if(tutStep===1){
+    ctx.fillStyle='rgba(40,90,140,0.7)';
+    ctx.beginPath();ctx.ellipse(gx,gy+20,90,26,0,0,TAU);ctx.fill();
+    ctx.setLineDash([6,6]);ctx.strokeStyle='#b9c8d8';ctx.lineWidth=2;
+    ctx.beginPath();ctx.moveTo(gx-170,gy-30);ctx.quadraticCurveTo(gx,gy-80,gx+170,gy-30);ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle='rgba(160,200,230,0.7)';ctx.beginPath();ctx.arc(gx-170,gy-30,12,0,TAU);ctx.fill();
+    ctx.font=FNT(13);ctx.fillStyle='#9fd4ee';ctx.fillText('水洼：绕行 · 减速',gx,gy+70);
+  }else{
+    ctx.fillStyle='rgba(10,20,32,0.8)';rr(gx-130,gy-8,260,18,8);ctx.fill();
+    ctx.fillStyle='#ffb36b';rr(gx-128,gy-6,150,14,6);ctx.fill();
+    ctx.font=FNT(13);ctx.fillStyle='#c6d4e2';ctx.fillText('热度：满了会过热熄火',gx,gy+40);
+  }
+  ctx.restore();
+  btn(W/2-100,540,200,48,tutStep<2?'下一步':'开始守夜',tutNext,tutStep===2);
+  ctx.font=FNT(12);ctx.fillStyle='#71828f';
+  ctx.fillText('空格 / 回车 也可继续',W/2,612);
+  ctx.textAlign='left';
+}
+function tutNext(){
+  click();
+  if(tutStep<2){tutStep++;return;}
+  tutSeen=1;try{localStorage.setItem('lh_tut','1');}catch(e){}
+  startGame();
+}
+function drawUpgrade(){
+  dim(0.66);
+  ctx.textAlign='center';
+  ctx.font=FNT(30,800);ctx.fillStyle='#e8eef4';
+  ctx.fillText(`第 ${wave} 波 已肃清`,W/2,150);
+  ctx.font=FNT(15);ctx.fillStyle='#b9c8d8';
+  ctx.fillText('选择一项强化（点击或按 1 / 2 / 3）',W/2,184);
+  const cw=240,chh=210,gap=40;
+  const x0=W/2-(cw*3+gap*2)/2,y0=240;
+  cards.forEach((c,i)=>{
+    const x=x0+i*(cw+gap);
+    const hov=mIn&&mx>=x&&mx<=x+cw&&my>=y0&&my<=y0+chh;
+    uiBtns.push({x,y:y0,w:cw,h:chh,cb:()=>pickUpgrade(i)});
+    ctx.fillStyle=hov?'rgba(40,62,86,0.95)':'rgba(20,34,52,0.92)';
+    rr(x,y0,cw,chh,12);ctx.fill();
+    ctx.strokeStyle=hov?'#ffb36b':'rgba(110,140,170,0.5)';ctx.lineWidth=1.5;
+    rr(x,y0,cw,chh,12);ctx.stroke();
+    ctx.font=FNT(22,800);ctx.fillStyle='#ffd9a0';
+    ctx.fillText(`${i+1}`,x+24,y0+42);
+    ctx.font=FNT(19,700);ctx.fillStyle='#e8eef4';
+    ctx.fillText(c.n,x+24,y0+92);
+    ctx.font=FNT(14);ctx.fillStyle='#b9c8d8';
+    let line='',y=y0+126;
+    for(const w of c.d){
+      if(ctx.measureText(line+w).width>cw-48){ctx.fillText(line,x+24,y);y+=22;line=w;}
+      else line+=w;
+    }
+    ctx.fillText(line,x+24,y);
+  });
+  ctx.font=FNT(13);ctx.fillStyle='#71828f';
+  ctx.fillText(`当前得分 ${fmt(score)}`,W/2,530);
+  ctx.textAlign='left';
+}
+function drawWin(){
+  dim(0.7);
+  ctx.textAlign='center';
+  ctx.font=FNT(48,800);ctx.fillStyle='#ffd9a0';
+  ctx.fillText('寒 潮 已 破',W/2,240);
+  ctx.font=FNT(17);ctx.fillStyle='#e8eef4';
+  ctx.fillText(`守住第 12 波 · 用时 ${playTime.toFixed(0)} 秒 · 得分 ${fmt(score)}`,W/2,288);
+  ctx.font=FNT(14);ctx.fillStyle='#9fb0c0';
+  ctx.fillText('最快通关已存入守夜者记录',W/2,316);
+  btn(W/2-230,390,220,52,'进入无尽模式',()=>{endless=true;makeCards();state='upgrade';},true);
+  btn(W/2+10,390,220,52,'重新开始',()=>startGame());
+  ctx.textAlign='left';
+}
+function drawLose(){
+  dim(0.7);
+  ctx.textAlign='center';
+  ctx.font=FNT(46,800);ctx.fillStyle='#ff8a6a';
+  ctx.fillText(loseReason==='core'?'灯 塔 熄 灭 了':'防 护 墙 告 破',W/2,236);
+  ctx.font=FNT(17);ctx.fillStyle='#e8eef4';
+  ctx.fillText(loseReason==='core'?'一头雾兽触及了灯塔核心，炉火骤然归零……':'墙体碎裂，雾兽涌入了小镇……',W/2,280);
+  ctx.font=FNT(16);ctx.fillStyle='#c6d4e2';
+  ctx.fillText(`坚持到第 ${wave} 波 · 得分 ${fmt(score)}`,W/2,318);
+  btn(W/2-110,400,220,52,'重新开始 (R)',()=>startGame(),true);
+  ctx.textAlign='left';
+}
+function drawPause(){
+  dim(0.6);
+  ctx.textAlign='center';
+  ctx.font=FNT(38,800);ctx.fillStyle='#e8eef4';
+  ctx.fillText('已 暂 停',W/2,300);
+  ctx.font=FNT(15);ctx.fillStyle='#b9c8d8';
+  ctx.fillText('P 继续 · R 重开 · M 静音',W/2,340);
+  btn(W/2-90,380,180,46,'继续',()=>{paused=false;});
+  ctx.textAlign='left';
+}
+function drawCrosshair(){
+  if(!mIn)return;
+  ctx.strokeStyle='rgba(255,217,160,0.85)';ctx.lineWidth=1.5;
+  ctx.beginPath();ctx.arc(mx,my,9,0,TAU);ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(mx-14,my);ctx.lineTo(mx-5,my);ctx.moveTo(mx+5,my);ctx.lineTo(mx+14,my);
+  ctx.moveTo(mx,my-14);ctx.lineTo(mx,my-5);ctx.moveTo(mx,my+5);ctx.lineTo(mx,my+14);
+  ctx.stroke();
+}
+function render(){
+  uiBtns=[];
+  cv.style.cursor=(state==='playing'&&!paused)?'none':'default';
+  renderWorld();
+  if(state==='playing'){drawHUD();if(!paused)drawCrosshair();}
+  else if(state==='title')drawTitle();
+  else if(state==='tutorial')drawTutorial();
+  else if(state==='upgrade'){drawHUD();drawUpgrade();}
+  else if(state==='win'){drawHUD();drawWin();}
+  else if(state==='lose'){drawHUD();drawLose();}
+  if(state==='playing'&&paused){drawHUD();drawPause();}
+}
+
+/* ================= 输入 ================= */
+function toGame(e){
+  const r=cv.getBoundingClientRect();
+  return{x:(e.clientX-r.left)*(W/r.width),y:(e.clientY-r.top)*(H/r.height)};
+}
+cv.addEventListener('pointermove',e=>{const p=toGame(e);mx=p.x;my=p.y;mIn=true;});
+cv.addEventListener('pointerdown',e=>{
+  initAudio();
+  const p=toGame(e);mx=p.x;my=p.y;
+  for(const b of uiBtns){
+    if(mx>=b.x&&mx<=b.x+b.w&&my>=b.y&&my<=b.y+b.h){b.cb();return;}
+  }
+  if(state==='playing'&&!paused){
+    if(e.button===0)firing=true;
+    else if(e.button===2)toggleMode();
+  }
+});
+addEventListener('pointerup',e=>{if(e.button===0)firing=false;});
+cv.addEventListener('contextmenu',e=>e.preventDefault());
+cv.addEventListener('pointerleave',()=>{mIn=false;firing=false;});
+addEventListener('blur',()=>{if(state==='playing')paused=true;firing=false;});
+addEventListener('keydown',e=>{
+  initAudio();
+  if(e.code==='Space')e.preventDefault();
+  if(e.code==='KeyM'){toggleMute();return;}
+  if(e.code==='KeyP'&&state==='playing'){paused=!paused;if(paused)firing=false;return;}
+  if(e.code==='KeyR'&&state!=='title'){startGame();return;}
+  if(state==='tutorial'&&(e.code==='Space'||e.code==='Enter')){tutNext();return;}
+  if(state==='playing'&&e.code==='Space'){toggleMode();return;}
+  if(state==='upgrade'&&/^Digit[123]$/.test(e.code)){pickUpgrade(+e.code.slice(5)-1);return;}
+});
+
+/* ================= 主循环 ================= */
+resetTerrain();computeFlow();
+let last=performance.now();
+function frame(now){
+  let dt=(now-last)/1000;last=now;
+  dt=Math.min(dt,0.05); // 帧率无关：限制单步防跳变
+  update(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
 </script>
 </body>
 </html>
