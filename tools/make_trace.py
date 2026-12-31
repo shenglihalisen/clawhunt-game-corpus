@@ -16,7 +16,7 @@ OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 
 
 def clean(s):
-    s = s.replace("C:\\Users\\小蛋糕", "<HOME>").replace("C:/Users/小蛋糕", "<HOME>")
+    s = s.replace(os.path.expanduser("~"), "<HOME>")
     s = (s.replace("D:\\workbuddyprojets\\2026-12-28-21-52-54", "<WORKSPACE>")
           .replace("D:/workbuddyprojets/2026-12-28-21-52-54", "<WORKSPACE>"))
     s = re.sub(r"(cph_|nvapi-|sk-)[A-Za-z0-9_\-]{6,}", lambda m: m.group(1) + "***", s)
