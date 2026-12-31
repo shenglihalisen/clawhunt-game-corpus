@@ -1,6 +1,6 @@
 $ws = 'D:\dsh-home\deepseek-harness\default-workspace'
 $v2 = "$ws\game-corpus-v2"
-$py = 'C:\Users\小蛋糕\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe'
+$py$py = (Get-Command python.exe -ErrorAction SilentlyContinue).Source; if (-not $py) { $py = 'python' }
 if (-not (Test-Path $py)) { $py = (Get-ChildItem 'D:\app\WorkBuddy\versions\5.14.2' -Recurse -Filter python.exe | Select-Object -First 1).FullName }
 $env:PYTHONIOENCODING = 'utf-8'
 foreach ($g in 'inkmoth','hivexpress') {
